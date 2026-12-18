@@ -6,7 +6,11 @@ struct Feed: Identifiable, Hashable {
     let mount: String
 
     var id: String { mount }
-    var url: URL { URL(string: "https://d.liveatc.net/\(mount)")! }
+    var url: URL {
+        // nocache like the LiveATC web player, so a stale redirect is not reused.
+        let stamp = Int(Date().timeIntervalSince1970)
+        return URL(string: "https://d.liveatc.net/\(mount)?nocache=\(stamp)")!
+    }
 
     static let presets: [Feed] = [
         Feed(name: "羽田 Tower", mount: "rjtt_twr"),
