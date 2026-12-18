@@ -25,6 +25,7 @@ final class Transcriber: NSObject, ObservableObject {
     private var player: AVPlayer?
     private var playerItem: AVPlayerItem?
     private var tap: AudioTap?
+    private var resolver: RedirectResolver?
     private var itemObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
@@ -104,24 +105,46 @@ final class Transcriber: NSObject, ObservableObject {
             return
         }
 
-        // LiveATC refuses some non-browser players; present as Safari.
-        let headers = [
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        // d.liveatc.net redirects to the actual Icecast server. AVPlayer
+        // never produced an audio track through that redirect, so resolve
+        // it with URLSession first and hand AVPlayer the final URL.
+        isRunning = true
+        status = "\(feed.name) に接続中…"
+        diag("connecting: \(feed.url.absoluteString)")
+        let gen = generation
+        resolveStreamURL(feed.url) { [weak self] resolved, info in
+            Task { @MainActor in
+                guard let self, self.isRunning, gen == self.generation else { return }
+                self.diag("resolved: \(info)")
+                self.startPlayer(url: resolved ?? feed.url, feed: feed)
+            }
+        }
+    }
+
+    private func resolveStreamURL(_ url: URL,
+                                  completion: @escaping (URL?, String) -> Void) {
+        var request = URLRequest(url: url)
+        // LiveATC refuses some non-browser clients; present as Safari.
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                 + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-            "Referer": "https://www.liveatc.net/",
-        ]
-        let asset = AVURLAsset(
-            url: feed.url,
-            options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("https://www.liveatc.net/", forHTTPHeaderField: "Referer")
+        request.setValue("0", forHTTPHeaderField: "Icy-MetaData")
+        let resolver = RedirectResolver(completion: completion)
+        self.resolver = resolver
+        let session = URLSession(configuration: .default, delegate: resolver, delegateQueue: nil)
+        session.dataTask(with: request).resume()
+    }
+
+    private func startPlayer(url: URL, feed: Feed) {
+        let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
         player.volume = monitorOn ? 1 : 0
         player.automaticallyWaitsToMinimizeStalling = false
         self.player = player
         self.playerItem = item
-        isRunning = true
-        status = "\(feed.name) に接続中…"
-        diag("connecting: \(feed.url.absoluteString)")
 
         itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
@@ -155,11 +178,12 @@ final class Transcriber: NSObject, ObservableObject {
         player.play()
         status = "\(feed.name) 受信中"
 
-        let gen = generation
         Task {
             for attempt in 1...10 {
                 let tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
-                guard self.isRunning, gen == self.generation, self.currentFeed == feed else { return }
+                // Not generation: recognition restarts bump it and must not
+                // cancel tap attachment.
+                guard self.isRunning, self.currentFeed == feed, self.playerItem === item else { return }
                 if let track = tracks.first {
                     let tap = AudioTap(
                         onBuffer: { [weak self] buffer in self?.handle(buffer: buffer) },
@@ -379,5 +403,38 @@ final class AudioTap {
             dst[i].mDataByteSize = UInt32(bytes)
         }
         onBuffer(pcm)
+    }
+}
+
+// MARK: - Redirect resolution
+
+/// Follows redirects until response headers arrive, reports the final URL,
+/// then cancels before the infinite stream body downloads.
+final class RedirectResolver: NSObject, URLSessionDataDelegate {
+    private var completion: ((URL?, String) -> Void)?
+
+    init(completion: @escaping (URL?, String) -> Void) {
+        self.completion = completion
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let http = response as? HTTPURLResponse
+        let info = "\(http?.statusCode ?? 0) \(response.mimeType ?? "-") "
+            + (response.url?.absoluteString ?? "-")
+        completion?(response.url, info)
+        completion = nil
+        completionHandler(.cancel)
+        session.invalidateAndCancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error, completion != nil {
+            completion?(nil, "resolve failed: \(error.localizedDescription)")
+            completion = nil
+        }
+        session.finishTasksAndInvalidate()
     }
 }
