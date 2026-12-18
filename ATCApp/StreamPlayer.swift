@@ -1,0 +1,277 @@
+import AudioToolbox
+import AVFoundation
+import Foundation
+
+/// Streams an Icecast MP3 feed with URLSession and decodes it with
+/// AudioFileStream + AudioConverter, bypassing AVPlayer entirely.
+///
+/// Why not AVPlayer: on LiveATC it reaches readyToPlay with rate 1.0 but
+/// produces no sound and exposes no audio track to tap (verified on device
+/// 2026-12-18). URLSession with a Safari User-Agent gets a clean 200
+/// audio/mpeg, so we decode the MP3 ourselves.
+///
+/// Output is 16 kHz mono float32 PCM: ideal for SFSpeechRecognizer and
+/// fine for monitor playback.
+final class StreamPlayer: NSObject, URLSessionDataDelegate {
+    var monitorOn = true {
+        didSet { playerNode.volume = monitorOn ? 1 : 0 }
+    }
+
+    private let onBuffer: (AVAudioPCMBuffer) -> Void
+    private let onDiag: (String) -> Void
+
+    private let engine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private let outputFormat = AVAudioFormat(
+        standardFormatWithSampleRate: 16_000, channels: 1)!
+
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var streamID: AudioFileStreamID?
+    private var converter: AudioConverterRef?
+    private var stopped = false
+    private var loggedFirstBuffer = false
+
+    private struct Packet {
+        var data: Data
+        var desc: AudioStreamPacketDescription
+    }
+    private var packetQueue: [Packet] = []
+    private var currentPacket: Packet?
+    private var currentDesc = AudioStreamPacketDescription()
+    /// Retains the packet bytes the converter is reading; the raw pointer
+    /// handed out in providePacket must stay valid until the next packet.
+    private var retainedPacketData: Data?
+
+    init(onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
+         onDiag: @escaping (String) -> Void) {
+        self.onBuffer = onBuffer
+        self.onDiag = onDiag
+        super.init()
+    }
+
+    func start(url: URL) {
+        engine.attach(playerNode)
+        engine.connect(playerNode, to: engine.mainMixerNode, format: outputFormat)
+        playerNode.volume = monitorOn ? 1 : 0
+        do {
+            try engine.start()
+            playerNode.play()
+        } catch {
+            onDiag("audio engine start failed: \(error.localizedDescription)")
+        }
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let status = AudioFileStreamOpen(
+            context,
+            { context, streamID, propertyID, _ in
+                let player = Unmanaged<StreamPlayer>.fromOpaque(context)
+                    .takeUnretainedValue()
+                player.handleProperty(streamID: streamID, propertyID: propertyID)
+            },
+            { context, byteCount, packetCount, inputData, packetDescriptions in
+                let player = Unmanaged<StreamPlayer>.fromOpaque(context)
+                    .takeUnretainedValue()
+                player.handlePackets(
+                    byteCount: byteCount, packetCount: packetCount,
+                    inputData: inputData, descriptions: packetDescriptions)
+            },
+            kAudioFileMP3Type,
+            &streamID)
+        if status != noErr {
+            onDiag("AudioFileStreamOpen failed: \(status)")
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("https://www.liveatc.net/", forHTTPHeaderField: "Referer")
+        request.setValue("0", forHTTPHeaderField: "Icy-MetaData")
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(
+            configuration: .default, delegate: self, delegateQueue: queue)
+        self.session = session
+        task = session.dataTask(with: request)
+        task?.resume()
+    }
+
+    func stop() {
+        stopped = true
+        task?.cancel()
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        playerNode.stop()
+        engine.stop()
+        if let converter { AudioConverterDispose(converter) }
+        converter = nil
+        if let streamID { AudioFileStreamClose(streamID) }
+        streamID = nil
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let http = response as? HTTPURLResponse
+        onDiag("stream response: \(http?.statusCode ?? 0) \(response.mimeType ?? "-")")
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        guard let streamID, !stopped else { return }
+        let status = data.withUnsafeBytes { raw -> OSStatus in
+            AudioFileStreamParseBytes(
+                streamID, UInt32(data.count), raw.baseAddress, [])
+        }
+        if status != noErr {
+            onDiag("AudioFileStreamParseBytes failed: \(status)")
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error, !stopped {
+            onDiag("stream ended: \(error.localizedDescription)")
+        }
+    }
+
+    private func handleProperty(streamID: AudioFileStreamID,
+                                propertyID: AudioFileStreamPropertyID) {
+        guard propertyID == kAudioFileStreamProperty_ReadyToProducePackets else { return }
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let status = AudioFileStreamGetProperty(
+            streamID, kAudioFileStreamProperty_DataFormat, &size, &format)
+        guard status == noErr else {
+            onDiag("get data format failed: \(status)")
+            return
+        }
+        onDiag("stream format: \(Int(format.mSampleRate)) Hz, "
+            + "\(format.mChannelsPerFrame) ch, formatID \(format.mFormatID)")
+
+        var output = AudioStreamBasicDescription(
+            mSampleRate: 16_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat
+                | kAudioFormatFlagIsPacked
+                | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0)
+        let convStatus = AudioConverterNew(&format, &output, &converter)
+        if convStatus != noErr {
+            onDiag("AudioConverterNew failed: \(convStatus)")
+        }
+    }
+
+    private func handlePackets(
+        byteCount: UInt32, packetCount: UInt32,
+        inputData: UnsafeRawPointer,
+        descriptions: UnsafeMutablePointer<AudioStreamPacketDescription>?
+    ) {
+        guard let descriptions else { return }
+        let base = inputData.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<Int(packetCount) {
+            let desc = descriptions[i]
+            let start = Int(desc.mStartOffset)
+            let length = Int(desc.mDataByteSize)
+            guard start + length <= Int(byteCount) else { continue }
+            let data = Data(bytes: base + start, count: length)
+            var stored = desc
+            stored.mStartOffset = 0
+            packetQueue.append(Packet(data: data, desc: stored))
+        }
+        drainConverter()
+    }
+
+    private func drainConverter() {
+        guard let converter, !stopped else { return }
+        let capacity = 8192
+        let samples = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        defer { samples.deallocate() }
+
+        for _ in 0..<64 {
+            if packetQueue.isEmpty && currentPacket == nil { break }
+            var ioPackets = UInt32(capacity)
+            var bufferList = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: UInt32(capacity * MemoryLayout<Float>.size),
+                    mData: UnsafeMutableRawPointer(samples)))
+            let status = AudioConverterFillComplexBuffer(
+                converter,
+                { _, ioNumberDataPackets, ioData, outPacketDescription, userData in
+                    guard let userData else {
+                        ioNumberDataPackets.pointee = 0
+                        return 1
+                    }
+                    let player = Unmanaged<StreamPlayer>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    return player.providePacket(
+                        ioNumberDataPackets: ioNumberDataPackets,
+                        ioData: ioData,
+                        outPacketDescription: outPacketDescription)
+                },
+                Unmanaged.passUnretained(self).toOpaque(),
+                &ioPackets,
+                &bufferList,
+                nil)
+            let frames = Int(ioPackets)
+            if frames > 0,
+               let buffer = AVAudioPCMBuffer(
+                   pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(frames)),
+               let channel = buffer.floatChannelData?[0] {
+                buffer.frameLength = AVAudioFrameCount(frames)
+                channel.update(from: samples, count: frames)
+                if !loggedFirstBuffer {
+                    loggedFirstBuffer = true
+                    onDiag("first decoded buffer: \(frames) frames")
+                }
+                onBuffer(buffer)
+                if playerNode.isPlaying {
+                    playerNode.scheduleBuffer(buffer, completionHandler: nil)
+                }
+            }
+            if status != noErr || frames == 0 { break }
+        }
+    }
+
+    private func providePacket(
+        ioNumberDataPackets: UnsafeMutablePointer<UInt32>,
+        ioData: UnsafeMutablePointer<AudioBufferList>,
+        outPacketDescription: UnsafeMutablePointer<
+            UnsafeMutablePointer<AudioStreamPacketDescription>?>?
+    ) -> OSStatus {
+        if currentPacket == nil {
+            guard !packetQueue.isEmpty else {
+                ioNumberDataPackets.pointee = 0
+                return 1
+            }
+            currentPacket = packetQueue.removeFirst()
+        }
+        guard let packet = currentPacket else {
+            ioNumberDataPackets.pointee = 0
+            return 1
+        }
+        currentPacket = nil
+        currentDesc = packet.desc
+        retainedPacketData = packet.data
+        ioNumberDataPackets.pointee = 1
+        ioData.pointee.mNumberBuffers = 1
+        ioData.pointee.mBuffers.mNumberChannels = 0
+        ioData.pointee.mBuffers.mDataByteSize = UInt32(packet.data.count)
+        ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(
+            mutating: (retainedPacketData! as NSData).bytes)
+        outPacketDescription?.pointee = withUnsafeMutablePointer(to: &currentDesc) { $0 }
+        return noErr
+    }
+}
