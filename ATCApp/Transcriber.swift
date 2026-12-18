@@ -138,7 +138,18 @@ final class Transcriber: NSObject, ObservableObject {
     }
 
     private func startPlayer(url: URL, feed: Feed) {
-        let asset = AVURLAsset(url: url)
+        // LiveATC returns 403 to AVPlayer's default AppleCoreMedia agent
+        // ("You do not have permission to access the requested resource"),
+        // while the same URL answers 200 to a Safari agent. Keep the
+        // browser headers on the resolved URL too.
+        let headers = [
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Referer": "https://www.liveatc.net/",
+        ]
+        let asset = AVURLAsset(
+            url: url,
+            options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
         player.volume = monitorOn ? 1 : 0
