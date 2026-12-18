@@ -162,7 +162,8 @@ final class Transcriber: NSObject, ObservableObject {
                 guard let self, self.isRunning else { return }
                 switch item.status {
                 case .readyToPlay:
-                    self.diag("player item readyToPlay")
+                    self.diag("player item readyToPlay (itemTracks=\(item.tracks.count))")
+                    self.player?.play()
                 case .failed:
                     let message = item.error?.localizedDescription ?? "unknown"
                     self.status = "再生失敗: \(message)"
@@ -190,8 +191,19 @@ final class Transcriber: NSObject, ObservableObject {
         status = "\(feed.name) 受信中"
 
         Task {
-            for attempt in 1...10 {
-                let tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+            for attempt in 1...30 {
+                // loadTracks can stay empty on a live Icecast stream even
+                // after readyToPlay; the item's own track list is the
+                // other place the audio track shows up.
+                var tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+                if tracks.isEmpty {
+                    tracks = item.tracks
+                        .map(\.assetTrack)
+                        .filter { $0.mediaType == .audio }
+                }
+                if tracks.isEmpty {
+                    tracks = asset.tracks(withMediaType: .audio)
+                }
                 // Not generation: recognition restarts bump it and must not
                 // cancel tap attachment.
                 guard self.isRunning, self.currentFeed == feed, self.playerItem === item else { return }
@@ -206,8 +218,12 @@ final class Transcriber: NSObject, ObservableObject {
                     self.diag("audio tap attached (attempt \(attempt))")
                     return
                 }
-                self.diag("no audio track yet (attempt \(attempt))")
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if attempt == 1 || attempt % 5 == 0 {
+                    self.diag("no audio track yet (attempt \(attempt), "
+                        + "itemTracks=\(item.tracks.count), status=\(item.status.rawValue), "
+                        + "likelyToKeepUp=\(item.isPlaybackLikelyToKeepUp))")
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
             self.status = "音声トラックが見つかりません。フィード名を確認してください"
         }
