@@ -10,10 +10,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
       - name: Install XcodeGen
         run: brew install xcodegen
+
       - name: Generate Xcode project
         run: xcodegen generate
+
       - name: Build (no code signing)
         run: |
           xcodebuild \
@@ -26,18 +29,28 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
+
       - name: Package unsigned IPA
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/ATCApp.app"
           test -d "$APP_PATH"
+          # CODE_SIGNING_ALLOWED=NO leaves the app with no signature at all,
+          # and some installers reject that with "integrity could not be
+          # verified". Ad-hoc sign it so the bundle is structurally valid;
+          # AltStore/SideStore/Feather etc. replace this signature anyway.
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --verbose=2 "$APP_PATH"
+          plutil -p "$APP_PATH/Info.plist"
+          file "$APP_PATH/ATCApp"
           rm -rf Payload ATCApp-unsigned.ipa
           mkdir Payload
           cp -R "$APP_PATH" Payload/
           zip -qry ATCApp-unsigned.ipa Payload
+          unzip -l ATCApp-unsigned.ipa
           ls -lh ATCApp-unsigned.ipa
+
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: ATCApp-unsigned-ipa
           path: ATCApp-unsigned.ipa
-          
