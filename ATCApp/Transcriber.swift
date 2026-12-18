@@ -5,11 +5,12 @@ import Speech
 
 /// Plays a LiveATC stream with AVPlayer, taps the decoded PCM audio with an
 /// MTAudioProcessingTap (pre-effects, so muting the monitor does not silence
-/// recognition), and feeds it to SFSpeechRecognizer running on-device.
+/// recognition), and feeds it to SFSpeechRecognizer.
 ///
-/// This avoids the WebKit problem where cross-origin stream audio is
-/// silenced before it reaches WebAudio: here the PCM comes straight from
-/// the player pipeline.
+/// Playback starts immediately; the tap is attached as soon as the audio
+/// track loads. (Gating play() on loadTracks left the app silent on live
+/// streams.) Diagnostic lines are written into the log so failures on a
+/// real device are visible instead of silent.
 @MainActor
 final class Transcriber: NSObject, ObservableObject {
     @Published var isRunning = false
@@ -22,7 +23,10 @@ final class Transcriber: NSObject, ObservableObject {
     }
 
     private var player: AVPlayer?
+    private var playerItem: AVPlayerItem?
     private var tap: AudioTap?
+    private var itemObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var request: SFSpeechAudioBufferRecognitionRequest? {
         didSet {
@@ -33,10 +37,13 @@ final class Transcriber: NSObject, ObservableObject {
     }
     private nonisolated let requestLock = NSLock()
     private nonisolated(unsafe) var sharedRequest: SFSpeechAudioBufferRecognitionRequest?
+    private nonisolated(unsafe) var bufferCount = 0
     private var task: SFSpeechRecognitionTask?
     private var restartTimer: Timer?
     private var currentFeed: Feed?
-    /// Serial queue for appending buffers / restarting recognition.
+    /// Incremented on every start/stop/recognition restart so stale
+    /// callbacks from a previous task cannot restart recognition again.
+    private var generation = 0
     private nonisolated let audioQueue = DispatchQueue(label: "atc.audio")
 
     // MARK: - Public control
@@ -50,6 +57,7 @@ final class Transcriber: NSObject, ObservableObject {
                 guard let self else { return }
                 guard auth == .authorized else {
                     self.status = "音声認識が許可されていません（設定 > プライバシー > 音声認識）"
+                    self.diag("speech authorization: \(auth.rawValue)")
                     return
                 }
                 self.beginPlayback(feed: feed)
@@ -58,19 +66,25 @@ final class Transcriber: NSObject, ObservableObject {
     }
 
     func stop() {
+        generation += 1
         restartTimer?.invalidate()
         restartTimer = nil
         task?.cancel()
         task = nil
         request?.endAudio()
         request = nil
+        itemObservation?.invalidate()
+        itemObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         player?.pause()
         player = nil
+        playerItem = nil
         tap = nil
         if isRunning { commitPartial() }
         isRunning = false
         levelDB = -80
-        if status != "停止中" { status = "停止中" }
+        status = "停止中"
     }
 
     func clearLog() {
@@ -90,50 +104,104 @@ final class Transcriber: NSObject, ObservableObject {
             return
         }
 
-        let item = AVPlayerItem(url: feed.url)
+        // LiveATC refuses some non-browser players; present as Safari.
+        let headers = [
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Referer": "https://www.liveatc.net/",
+        ]
+        let asset = AVURLAsset(
+            url: feed.url,
+            options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
         player.volume = monitorOn ? 1 : 0
+        player.automaticallyWaitsToMinimizeStalling = false
         self.player = player
+        self.playerItem = item
         isRunning = true
         status = "\(feed.name) に接続中…"
+        diag("connecting: \(feed.url.absoluteString)")
 
-        Task {
-            // Attach the tap once the audio track is known.
-            let tracks = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []
-            guard self.isRunning, self.currentFeed == feed else { return }
-            if let track = tracks.first {
-                let tap = AudioTap { [weak self] buffer in
-                    self?.handle(buffer: buffer)
+        itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.isRunning else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.diag("player item readyToPlay")
+                case .failed:
+                    let message = item.error?.localizedDescription ?? "unknown"
+                    self.status = "再生失敗: \(message)"
+                    self.diag("player item failed: \(message)")
+                    if let log = item.errorLog()?.events.last {
+                        self.diag("errorLog: \(log.errorStatusCode) \(log.errorComment ?? "") \(log.uri ?? "")")
+                    }
+                default:
+                    break
                 }
-                tap.attach(to: item, track: track)
-                self.tap = tap
-            } else {
-                self.status = "音声トラックが見つかりません。フィード名を確認してください"
             }
-            self.startRecognition()
-            player.play()
-            self.status = "\(feed.name) 受信中（端末内認識）"
+        }
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor in
+                guard let self, self.isRunning else { return }
+                self.diag("timeControlStatus: \(player.timeControlStatus.rawValue) "
+                    + "rate=\(player.rate) reason=\(player.reasonForWaitingToPlay?.rawValue ?? "-")")
+            }
+        }
+
+        // Start recognition and playback now; attach the tap when the
+        // track shows up. Never gate play() on loadTracks for a live stream.
+        startRecognition()
+        player.play()
+        status = "\(feed.name) 受信中"
+
+        let gen = generation
+        Task {
+            for attempt in 1...10 {
+                let tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+                guard self.isRunning, gen == self.generation, self.currentFeed == feed else { return }
+                if let track = tracks.first {
+                    let tap = AudioTap(
+                        onBuffer: { [weak self] buffer in self?.handle(buffer: buffer) },
+                        onFormat: { [weak self] description in
+                            Task { @MainActor in self?.diag("tap format: \(description)") }
+                        })
+                    tap.attach(to: item, track: track)
+                    self.tap = tap
+                    self.diag("audio tap attached (attempt \(attempt))")
+                    return
+                }
+                self.diag("no audio track yet (attempt \(attempt))")
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+            self.status = "音声トラックが見つかりません。フィード名を確認してください"
         }
     }
 
     /// Called on the tap's render thread.
     private nonisolated func handle(buffer: AVAudioPCMBuffer) {
-        // Level meter (float buffers only; tap converts to float32).
-        if let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-            var sum: Float = 0
-            let n = Int(buffer.frameLength)
-            for i in 0..<n { sum += ch[i] * ch[i] }
-            let rms = sqrt(sum / Float(n))
-            let db = rms > 0 ? 20 * log10(Double(rms)) : -80
-            Task { @MainActor [weak self] in
-                self?.levelDB = max(-80, db)
+        bufferCount += 1
+        // Level meter, throttled so we do not flood the main actor.
+        if bufferCount % 20 == 0, buffer.frameLength > 0 {
+            var db = -80.0
+            if let ch = buffer.floatChannelData?[0] {
+                var sum: Float = 0
+                let n = Int(buffer.frameLength)
+                for i in 0..<n { sum += ch[i] * ch[i] }
+                let rms = sqrt(sum / Float(n))
+                if rms > 0 { db = 20 * log10(Double(rms)) }
+            } else if let ch = buffer.int16ChannelData?[0] {
+                var sum: Double = 0
+                let n = Int(buffer.frameLength)
+                for i in 0..<n { let v = Double(ch[i]) / 32768; sum += v * v }
+                let rms = sqrt(sum / Double(n))
+                if rms > 0 { db = 20 * log10(rms) }
             }
+            let level = max(-80, db)
+            Task { @MainActor [weak self] in self?.levelDB = level }
         }
         audioQueue.async { [weak self] in
-            guard let self else { return }
-            // request is only touched on audioQueue / main during restart;
-            // append is documented thread-safe for the request object.
-            self.currentRequest()?.append(buffer)
+            self?.currentRequest()?.append(buffer)
         }
     }
 
@@ -146,10 +214,18 @@ final class Transcriber: NSObject, ObservableObject {
     // MARK: - Speech recognition (restarted periodically; iOS caps a task)
 
     private func startRecognition() {
-        guard let recognizer, recognizer.isAvailable else {
-            status = "音声認識が利用できません"
+        guard let recognizer else {
+            status = "音声認識（en-US）が利用できません"
+            diag("recognizer is nil")
             return
         }
+        guard recognizer.isAvailable else {
+            status = "音声認識が利用できません"
+            diag("recognizer not available")
+            return
+        }
+        generation += 1
+        let gen = generation
         task?.cancel()
         request?.endAudio()
 
@@ -157,28 +233,31 @@ final class Transcriber: NSObject, ObservableObject {
         req.shouldReportPartialResults = true
         req.addsPunctuation = false
         req.taskHint = .dictation
-        if recognizer.supportsOnDeviceRecognition {
-            req.requiresOnDeviceRecognition = true
-        }
+        // Do not force on-device: the en-US model may not be downloaded on a
+        // Japanese device, which makes every task fail instantly. Server
+        // recognition is fine while streaming anyway.
+        req.requiresOnDeviceRecognition = false
         request = req
+        diag("recognition started (onDeviceSupported=\(recognizer.supportsOnDeviceRecognition))")
 
         task = recognizer.recognitionTask(with: req) { [weak self] result, error in
             Task { @MainActor in
-                guard let self, self.isRunning else { return }
+                guard let self, self.isRunning, gen == self.generation else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
                     if result.isFinal {
                         if !text.isEmpty { self.appendLine(text) }
                         self.partial = ""
-                        self.startRecognition()
-                    } else {
-                        self.partial = text
+                        self.scheduleRestart(after: 0.3)
+                        return
                     }
+                    self.partial = text
                 }
-                if error != nil {
-                    // Silence timeouts etc. are routine on ATC feeds: restart.
+                if let error {
+                    let nsError = error as NSError
+                    self.diag("recognition error: \(nsError.domain) \(nsError.code) \(nsError.localizedDescription)")
                     self.commitPartial()
-                    self.startRecognition()
+                    self.scheduleRestart(after: 0.7)
                 }
             }
         }
@@ -187,10 +266,19 @@ final class Transcriber: NSObject, ObservableObject {
         restartTimer?.invalidate()
         restartTimer = Timer.scheduledTimer(withTimeInterval: 50, repeats: false) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.isRunning else { return }
+                guard let self, self.isRunning, gen == self.generation else { return }
                 self.commitPartial()
                 self.startRecognition()
             }
+        }
+    }
+
+    private func scheduleRestart(after seconds: Double) {
+        let gen = generation
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard self.isRunning, gen == self.generation else { return }
+            self.startRecognition()
         }
     }
 
@@ -205,22 +293,27 @@ final class Transcriber: NSObject, ObservableObject {
         lines.append("[\(time)] \(text)")
         if lines.count > 500 { lines.removeFirst(lines.count - 500) }
     }
+
+    private func diag(_ message: String) {
+        appendLine("[diag] \(message)")
+    }
 }
 
 // MARK: - MTAudioProcessingTap wrapper
 
-/// Extracts PCM from an AVPlayerItem and delivers float32 mono buffers
-/// resampled to 16 kHz (what SFSpeechRecognizer prefers).
+/// Extracts PCM from an AVPlayerItem and delivers the buffers as-is.
+/// SFSpeechRecognizer accepts the player's native format (typically
+/// 44.1/48 kHz float32), so no resampling step can silently zero the audio.
 final class AudioTap {
     private let onBuffer: (AVAudioPCMBuffer) -> Void
+    private let onFormat: (String) -> Void
     private var tapRef: MTAudioProcessingTap?
     private var inputFormat: AVAudioFormat?
-    private var converter: AVAudioConverter?
-    private let targetFormat = AVAudioFormat(
-        commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
-    init(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) {
+    init(onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
+         onFormat: @escaping (String) -> Void) {
         self.onBuffer = onBuffer
+        self.onFormat = onFormat
     }
 
     func attach(to item: AVPlayerItem, track: AVAssetTrack) {
@@ -266,7 +359,8 @@ final class AudioTap {
         var asbd = format
         inputFormat = AVAudioFormat(streamDescription: &asbd)
         if let inputFormat {
-            converter = AVAudioConverter(from: inputFormat, to: targetFormat)
+            onFormat("\(inputFormat.sampleRate) Hz, \(inputFormat.channelCount) ch, "
+                + "commonFormat=\(inputFormat.commonFormat.rawValue), interleaved=\(inputFormat.isInterleaved)")
         }
     }
 
@@ -276,7 +370,6 @@ final class AudioTap {
         guard let pcm = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else { return }
         pcm.frameLength = frameCount
 
-        // Copy source audio into the PCM buffer.
         let src = UnsafeMutableAudioBufferListPointer(bufferList)
         let dst = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
         for i in 0..<min(src.count, dst.count) {
@@ -285,25 +378,6 @@ final class AudioTap {
             memcpy(d, s, bytes)
             dst[i].mDataByteSize = UInt32(bytes)
         }
-
-        // Convert to 16 kHz float32 mono.
-        guard let converter else { onBuffer(pcm); return }
-        let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-        let outCapacity = AVAudioFrameCount(Double(frameCount) * ratio) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
-        var fed = false
-        var convError: NSError?
-        converter.convert(to: out, error: &convError) { _, outStatus in
-            if fed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            fed = true
-            outStatus.pointee = .haveData
-            return pcm
-        }
-        if convError == nil, out.frameLength > 0 {
-            onBuffer(out)
-        }
+        onBuffer(pcm)
     }
 }
