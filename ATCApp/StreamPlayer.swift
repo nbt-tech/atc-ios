@@ -42,6 +42,13 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     /// Retains the packet bytes the converter is reading; the raw pointer
     /// handed out in providePacket must stay valid until the next packet.
     private var retainedPacketData: Data?
+    private var streamURL: URL?
+    private var reconnectCount = 0
+    private var bytesReceived = 0
+    private var buffersDecoded = 0
+    private var icyMetaInt = 0
+    private var icyAudioRemaining = 0
+    private var icyMetaRemaining = -1
 
     init(onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
          onDiag: @escaping (String) -> Void) {
@@ -51,6 +58,8 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     }
 
     func start(url: URL) {
+        streamURL = url
+        // Monitor playback graph.
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: outputFormat)
         playerNode.volume = monitorOn ? 1 : 0
@@ -61,6 +70,23 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             onDiag("audio engine start failed: \(error.localizedDescription)")
         }
 
+        connect()
+    }
+
+    private func connect() {
+        guard let url = streamURL, !stopped else { return }
+        if let converter { AudioConverterDispose(converter) }
+        converter = nil
+        if let streamID { AudioFileStreamClose(streamID) }
+        streamID = nil
+        packetQueue.removeAll()
+        currentPacket = nil
+        icyMetaInt = 0
+        icyAudioRemaining = 0
+        icyMetaRemaining = -1
+        bytesReceived = 0
+
+        // MP3 parser.
         let context = Unmanaged.passUnretained(self).toOpaque()
         let status = AudioFileStreamOpen(
             context,
@@ -117,26 +143,72 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         let http = response as? HTTPURLResponse
-        onDiag("stream response: \(http?.statusCode ?? 0) \(response.mimeType ?? "-")")
+        if let metaint = http?.value(forHTTPHeaderField: "icy-metaint"),
+           let value = Int(metaint), value > 0 {
+            icyMetaInt = value
+            icyAudioRemaining = value
+        }
+        onDiag("stream response: \(http?.statusCode ?? 0) \(response.mimeType ?? "-")"
+            + " icy-metaint=\(icyMetaInt)")
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive data: Data) {
         guard let streamID, !stopped else { return }
-        let status = data.withUnsafeBytes { raw -> OSStatus in
+        bytesReceived += data.count
+        let audio = stripICYMetadata(data)
+        guard !audio.isEmpty else { return }
+        let status = audio.withUnsafeBytes { raw -> OSStatus in
             AudioFileStreamParseBytes(
-                streamID, UInt32(data.count), raw.baseAddress, [])
+                streamID, UInt32(audio.count), raw.baseAddress, [])
         }
         if status != noErr {
             onDiag("AudioFileStreamParseBytes failed: \(status)")
         }
     }
 
+    private func stripICYMetadata(_ data: Data) -> Data {
+        guard icyMetaInt > 0 else { return data }
+        var out = Data()
+        var index = data.startIndex
+        while index < data.endIndex {
+            if icyMetaRemaining >= 0 {
+                let take = min(icyMetaRemaining, data.distance(from: index, to: data.endIndex))
+                index = data.index(index, offsetBy: take)
+                icyMetaRemaining -= take
+                if icyMetaRemaining == 0 {
+                    icyMetaRemaining = -1
+                    icyAudioRemaining = icyMetaInt
+                }
+            } else if icyAudioRemaining == 0 {
+                icyMetaRemaining = Int(data[index]) * 16
+                index = data.index(after: index)
+                if icyMetaRemaining == 0 {
+                    icyMetaRemaining = -1
+                    icyAudioRemaining = icyMetaInt
+                }
+            } else {
+                let take = min(icyAudioRemaining, data.distance(from: index, to: data.endIndex))
+                out.append(data[index..<data.index(index, offsetBy: take)])
+                index = data.index(index, offsetBy: take)
+                icyAudioRemaining -= take
+            }
+        }
+        return out
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        if let error, !stopped {
-            onDiag("stream ended: \(error.localizedDescription)")
+        guard !stopped else { return }
+        reconnectCount += 1
+        onDiag("stream ended: \(error?.localizedDescription ?? "closed")"
+            + " (bytes=\(bytesReceived), buffers=\(buffersDecoded))"
+            + " reconnecting #\(reconnectCount)")
+        let delay = min(15.0, 1.0 * pow(2.0, Double(min(reconnectCount, 4))))
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.connect()
         }
     }
 
@@ -236,6 +308,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                     loggedFirstBuffer = true
                     onDiag("first decoded buffer: \(frames) frames")
                 }
+                buffersDecoded += 1
                 onBuffer(buffer)
                 if playerNode.isPlaying {
                     playerNode.scheduleBuffer(buffer, completionHandler: nil)
