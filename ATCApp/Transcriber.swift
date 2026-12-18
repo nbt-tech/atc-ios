@@ -308,8 +308,44 @@ final class Transcriber: NSObject, ObservableObject {
 
     private func commitPartial() {
         let text = partial.trimmingCharacters(in: .whitespaces)
-        if !text.isEmpty { appendLine(text) }
+        if !text.isEmpty { appendLine(Self.natoConverted(text)) }
         partial = ""
+    }
+
+    /// "bravo one four" -> "B14", "five six six hotel" -> "566H".
+    static func natoConverted(_ text: String) -> String {
+        let map: [String: String] = [
+            "alpha": "A", "alfa": "A", "bravo": "B", "charlie": "C",
+            "delta": "D", "echo": "E", "foxtrot": "F", "golf": "G",
+            "hotel": "H", "india": "I", "juliett": "J", "juliet": "J",
+            "kilo": "K", "lima": "L", "mike": "M", "november": "N",
+            "oscar": "O", "papa": "P", "quebec": "Q", "romeo": "R",
+            "sierra": "S", "tango": "T", "uniform": "U", "victor": "V",
+            "whiskey": "W", "xray": "X", "x-ray": "X", "yankee": "Y",
+            "zulu": "Z",
+            "zero": "0", "one": "1", "two": "2", "three": "3", "tree": "3",
+            "four": "4", "five": "5", "fife": "5", "six": "6",
+            "seven": "7", "eight": "8", "nine": "9", "niner": "9",
+        ]
+        var out: [String] = []
+        var chunk = ""
+        func flush() {
+            if !chunk.isEmpty { out.append(chunk); chunk = "" }
+        }
+        for raw in text.split(separator: " ") {
+            let token = String(raw)
+            let core = token.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?"))
+            if let mapped = map[core.lowercased()] {
+                chunk += mapped
+                let suffix = String(token.dropFirst(core.count))
+                if !suffix.isEmpty { flush(); out[out.count - 1] += suffix }
+            } else {
+                flush()
+                out.append(token)
+            }
+        }
+        flush()
+        return out.joined(separator: " ")
     }
 
     private func appendLine(_ text: String) {
