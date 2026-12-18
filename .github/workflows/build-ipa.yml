@@ -14,13 +14,14 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode project
-        run: xcodegen generate
-
+      # Icon first: XcodeGen only references files that exist when it runs.
       - name: Generate app icon
         run: |
           python3 -m pip install --quiet --break-system-packages pillow
           python3 scripts/make_icon.py
+
+      - name: Generate Xcode project
+        run: xcodegen generate
 
       - name: Build (no code signing)
         run: |
