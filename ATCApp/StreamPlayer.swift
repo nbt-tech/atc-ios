@@ -309,10 +309,18 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                     onDiag("first decoded buffer: \(frames) frames")
                 }
                 buffersDecoded += 1
-                onBuffer(buffer)
-                if playerNode.isPlaying {
-                    playerNode.scheduleBuffer(buffer, completionHandler: nil)
+                if buffersDecoded % 50 == 0 {
+                    var peak: Float = 0
+                    for i in 0..<frames { peak = max(peak, abs(samples[i])) }
+                    onDiag("decoded buffers=\(buffersDecoded) peak=\(peak) "
+                        + "nodePlaying=\(playerNode.isPlaying) engine=\(engine.isRunning)")
                 }
+                onBuffer(buffer)
+                // Always schedule and revive the node: after an underrun
+                // isPlaying goes false, and gating on it silenced the
+                // monitor forever after the first burst.
+                playerNode.scheduleBuffer(buffer, completionHandler: nil)
+                if !playerNode.isPlaying { playerNode.play() }
             }
             if status != noErr || frames == 0 { break }
         }
