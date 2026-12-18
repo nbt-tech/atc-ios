@@ -17,6 +17,11 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Generate app icon
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 scripts/make_icon.py
+
       - name: Build (no code signing)
         run: |
           xcodebuild \
