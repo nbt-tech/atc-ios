@@ -1,11 +1,24 @@
 import AVFoundation
 import Foundation
-import Speech
+import WhisperKit
 
 /// Streams LiveATC via StreamPlayer (URLSession + MP3 decode; AVPlayer
-/// produced no sound or audio track on these feeds) and feeds the PCM to
-/// SFSpeechRecognizer. Diagnostic lines are written into the log so
-/// failures on a real device are visible instead of silent.
+/// produced no sound or audio track on these feeds), segments the PCM
+/// into per-transmission chunks with a simple energy VAD, and transcribes
+/// each chunk on-device with WhisperKit (CoreML / Neural Engine).
+///
+/// Why WhisperKit: the web version's ATC whisper-small.en took ~10 s/item
+/// in iPhone WASM and WebGPU is unavailable in the iOS web view, so it
+/// could never keep up with live traffic. CoreML on the Neural Engine is
+/// expected to be far faster; every segment logs its inference seconds in
+/// [diag] so the real speed is visible on device.
+///
+/// Model note: this uses the stock OpenAI small.en CoreML model
+/// ("small.en" in argmaxinc/whisperkit-coreml, downloaded on first use).
+/// No ready-made ATCO2/ATC-fine-tuned CoreML small.en was found on
+/// Hugging Face (the ATC models used by the web version are ONNX only);
+/// producing one would require conversion with whisperkittools. The ATC
+/// phraseology prompt below partially compensates.
 @MainActor
 final class Transcriber: NSObject, ObservableObject {
     @Published var isRunning = false
@@ -18,51 +31,70 @@ final class Transcriber: NSObject, ObservableObject {
     }
 
     private var streamPlayer: StreamPlayer?
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-    private var request: SFSpeechAudioBufferRecognitionRequest? {
-        didSet {
-            requestLock.lock()
-            sharedRequest = request
-            requestLock.unlock()
-        }
-    }
-    private nonisolated let requestLock = NSLock()
-    private nonisolated(unsafe) var sharedRequest: SFSpeechAudioBufferRecognitionRequest?
-    private nonisolated(unsafe) var bufferCount = 0
-    private var task: SFSpeechRecognitionTask?
-    private var restartTimer: Timer?
     private var currentFeed: Feed?
+    /// Incremented on every start/stop so stale async work (model load,
+    /// inference) from a previous session cannot write into the log.
     private var generation = 0
-    private nonisolated let audioQueue = DispatchQueue(label: "atc.audio")
+
+    // WhisperKit pipeline, kept across stop/start so the model is only
+    // downloaded and loaded once per app launch.
+    private var whisper: WhisperKit?
+    private var modelLoadTask: Task<WhisperKit, Error>?
+    private var lastDownloadPercent = -1
+
+    // VAD segmentation runs on the decoder thread; finished segments are
+    // handed to the main actor for queueing.
+    private nonisolated let segmenter = Segmenter()
+    private nonisolated(unsafe) var bufferCount = 0
+
+    // Inference queue: at most 2 waiting segments; when a third arrives
+    // the oldest waiting one is discarded so we always transcribe the
+    // freshest traffic instead of falling further behind.
+    private var waitingSegments: [[Float]] = []
+    private var inferenceTask: Task<Void, Never>?
+    private var inferenceBusy = false
+
+    private static let modelName = "small.en"
+    private static let atcPrompt =
+        "Tokyo Tower, Japan Air 558, All Nippon 118, runway 34 right, "
+        + "cleared to land, cleared for takeoff, line up and wait, "
+        + "contact ground 121.85, squawk 2000, descend and maintain "
+        + "8000, climb flight level 240, heading 270, speed 210 knots, "
+        + "QNH 1013, roger, wilco, affirm, negative."
+
+    // MARK: - Public control
 
     func start(feed: Feed) {
         stop()
         currentFeed = feed
-        status = "音声認識の許可を確認中…"
-        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
-            Task { @MainActor in
-                guard let self else { return }
-                guard auth == .authorized else {
-                    self.status = "音声認識が許可されていません（設定 > プライバシー > 音声認識）"
-                    self.diag("speech authorization: \(auth.rawValue)")
-                    return
-                }
-                self.beginPlayback(feed: feed)
+        generation += 1
+        let gen = generation
+        beginPlayback(feed: feed)
+        // Load (and on first launch download) the model in parallel with
+        // connecting, so early audio is segmented and queued, not lost.
+        Task { @MainActor in
+            do {
+                _ = try await self.loadWhisperIfNeeded()
+                guard gen == self.generation, self.isRunning else { return }
+                self.pumpQueue(generation: gen)
+            } catch {
+                guard gen == self.generation else { return }
+                self.status = "Whisperモデル読み込み失敗: \(error.localizedDescription)"
+                self.diag("whisper load failed: \(error)")
             }
         }
     }
 
     func stop() {
         generation += 1
-        restartTimer?.invalidate()
-        restartTimer = nil
-        task?.cancel()
-        task = nil
-        request?.endAudio()
-        request = nil
         streamPlayer?.stop()
         streamPlayer = nil
-        if isRunning { commitPartial() }
+        segmenter.reset()
+        waitingSegments.removeAll()
+        inferenceTask?.cancel()
+        inferenceTask = nil
+        inferenceBusy = false
+        partial = ""
         isRunning = false
         levelDB = -80
         status = "停止中"
@@ -72,6 +104,56 @@ final class Transcriber: NSObject, ObservableObject {
         lines.removeAll()
         partial = ""
     }
+
+    // MARK: - WhisperKit loading
+
+    private func loadWhisperIfNeeded() async throws -> WhisperKit {
+        if let whisper { return whisper }
+        if let modelLoadTask { return try await modelLoadTask.value }
+
+        status = "Whisper small.en モデル準備中（初回はダウンロード）…"
+        diag("whisper loading model=\(Self.modelName) "
+            + "(first launch downloads ~500MB from Hugging Face)")
+        lastDownloadPercent = -1
+        let started = Date()
+        let task = Task<WhisperKit, Error> { [weak self] in
+            let config = WhisperKitConfig(
+                model: Self.modelName,
+                verbose: false,
+                prewarm: true,
+                load: true,
+                downloadProgressCallback: { progress in
+                    let percent = Int(progress.fractionCompleted * 100)
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              percent >= self.lastDownloadPercent + 5
+                                || percent == 100 else { return }
+                        self.lastDownloadPercent = percent
+                        self.diag("whisper download \(percent)%")
+                        self.status = "Whisperモデルダウンロード中 \(percent)%"
+                    }
+                })
+            return try await WhisperKit(config)
+        }
+        modelLoadTask = task
+        do {
+            let pipe = try await task.value
+            whisper = pipe
+            modelLoadTask = nil
+            let seconds = Date().timeIntervalSince(started)
+            diag(String(format: "whisper ready model=%@ load=%.1fs",
+                        Self.modelName, seconds))
+            if isRunning, let currentFeed {
+                status = "\(currentFeed.name) 受信中（Whisper small.en）"
+            }
+            return pipe
+        } catch {
+            modelLoadTask = nil
+            throw error
+        }
+    }
+
+    // MARK: - Streaming
 
     private func beginPlayback(feed: Feed) {
         do {
@@ -83,116 +165,126 @@ final class Transcriber: NSObject, ObservableObject {
             return
         }
 
+        // AVPlayer reached readyToPlay on LiveATC but produced no sound
+        // and no audio track (device-verified 2026-12-18), so the stream
+        // is downloaded with URLSession and MP3-decoded ourselves.
+        // Combined stereo feeds are downmixed to mono by the converter:
+        // simultaneous L/R calls can garble each other (known v1 limit).
         isRunning = true
         status = "\(feed.name) に接続中…"
         diag("connecting: \(feed.url.absoluteString)")
+        let gen = generation
         let player = StreamPlayer(
-            onBuffer: { [weak self] buffer in self?.handle(buffer: buffer) },
+            onBuffer: { [weak self] buffer in
+                self?.handle(buffer: buffer, generation: gen)
+            },
             onDiag: { [weak self] message in
-                Task { @MainActor in self?.diag(message) }
+                Task { @MainActor in
+                    guard let self, gen == self.generation else { return }
+                    self.diag(message)
+                }
             })
         player.monitorOn = monitorOn
         streamPlayer = player
-        startRecognition()
         player.start(url: feed.url)
-        status = "\(feed.name) 受信中"
+        status = "\(feed.name) 受信中（モデル準備中）"
     }
 
     /// Called on the stream decoder thread.
-    private nonisolated func handle(buffer: AVAudioPCMBuffer) {
+    private nonisolated func handle(buffer: AVAudioPCMBuffer, generation gen: Int) {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0
+        else { return }
+        let count = Int(buffer.frameLength)
+        let samples = Array(UnsafeBufferPointer(start: channel, count: count))
+
         bufferCount += 1
-        if bufferCount % 20 == 0, buffer.frameLength > 0 {
-            var db = -80.0
-            if let ch = buffer.floatChannelData?[0] {
-                var sum: Float = 0
-                let n = Int(buffer.frameLength)
-                for i in 0..<n { sum += ch[i] * ch[i] }
-                let rms = sqrt(sum / Float(n))
-                if rms > 0 { db = 20 * log10(Double(rms)) }
-            }
-            let level = max(-80, db)
-            Task { @MainActor [weak self] in self?.levelDB = level }
-        }
-        audioQueue.async { [weak self] in
-            self?.currentRequest()?.append(buffer)
-        }
-    }
-
-    private nonisolated func currentRequest() -> SFSpeechAudioBufferRecognitionRequest? {
-        requestLock.lock()
-        defer { requestLock.unlock() }
-        return sharedRequest
-    }
-
-    private func startRecognition() {
-        guard let recognizer else {
-            status = "音声認識（en-US）が利用できません"
-            diag("recognizer is nil")
-            return
-        }
-        guard recognizer.isAvailable else {
-            status = "音声認識が利用できません"
-            diag("recognizer not available")
-            return
-        }
-        generation += 1
-        let gen = generation
-        task?.cancel()
-        request?.endAudio()
-
-        let req = SFSpeechAudioBufferRecognitionRequest()
-        req.shouldReportPartialResults = true
-        req.addsPunctuation = false
-        req.taskHint = .dictation
-        req.requiresOnDeviceRecognition = false
-        request = req
-        diag("recognition started (onDeviceSupported=\(recognizer.supportsOnDeviceRecognition))")
-
-        task = recognizer.recognitionTask(with: req) { [weak self] result, error in
-            Task { @MainActor in
-                guard let self, self.isRunning, gen == self.generation else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
-                    if result.isFinal {
-                        if !text.isEmpty { self.appendLine(Self.natoConverted(text)) }
-                        self.partial = ""
-                        self.scheduleRestart(after: 0.3)
-                        return
-                    }
-                    self.partial = text
-                }
-                if let error {
-                    let nsError = error as NSError
-                    self.diag("recognition error: \(nsError.domain) \(nsError.code) \(nsError.localizedDescription)")
-                    self.commitPartial()
-                    self.scheduleRestart(after: 0.7)
-                }
+        if bufferCount % 20 == 0 {
+            var sum: Float = 0
+            for sample in samples { sum += sample * sample }
+            let rms = sqrt(sum / Float(count))
+            let level = rms > 0 ? max(-80, 20 * log10(Double(rms))) : -80
+            Task { @MainActor [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.levelDB = level
             }
         }
 
-        restartTimer?.invalidate()
-        restartTimer = Timer.scheduledTimer(withTimeInterval: 50, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isRunning, gen == self.generation else { return }
-                self.commitPartial()
-                self.startRecognition()
+        for segment in segmenter.append(samples) {
+            Task { @MainActor [weak self] in
+                guard let self, gen == self.generation, self.isRunning
+                else { return }
+                self.enqueue(segment: segment, generation: gen)
             }
         }
     }
 
-    private func scheduleRestart(after seconds: Double) {
-        let gen = generation
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            guard self.isRunning, gen == self.generation else { return }
-            self.startRecognition()
+    // MARK: - Inference queue
+
+    private func enqueue(segment: [Float], generation gen: Int) {
+        if waitingSegments.count >= 2 {
+            waitingSegments.removeFirst()
+            diag("queue full: discarded oldest waiting segment")
+        }
+        waitingSegments.append(segment)
+        pumpQueue(generation: gen)
+    }
+
+    private func pumpQueue(generation gen: Int) {
+        guard !inferenceBusy, let whisper, !waitingSegments.isEmpty else { return }
+        let segment = waitingSegments.removeFirst()
+        inferenceBusy = true
+        partial = "認識中…"
+        inferenceTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.transcribe(segment: segment, pipe: whisper, generation: gen)
+            self.inferenceBusy = false
+            self.partial = ""
+            guard gen == self.generation, self.isRunning else { return }
+            self.pumpQueue(generation: gen)
         }
     }
 
-    private func commitPartial() {
-        let text = partial.trimmingCharacters(in: .whitespaces)
-        if !text.isEmpty { appendLine(Self.natoConverted(text)) }
-        partial = ""
+    private func transcribe(segment: [Float], pipe: WhisperKit,
+                            generation gen: Int) async {
+        var options = DecodingOptions(
+            task: .transcribe,
+            language: "en",
+            temperature: 0,
+            usePrefillPrompt: true,
+            skipSpecialTokens: true,
+            withoutTimestamps: true)
+        if let tokenizer = pipe.tokenizer {
+            options.promptTokens = tokenizer
+                .encode(text: Self.atcPrompt)
+                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+        }
+        let audioSeconds = Double(segment.count) / 16_000
+        let started = Date()
+        do {
+            let results = try await pipe.transcribe(
+                audioArray: segment, decodeOptions: options)
+            let elapsed = Date().timeIntervalSince(started)
+            guard gen == generation, isRunning else { return }
+            diag(String(format: "whisper segment audio=%.1fs inference=%.2fs queue=%d",
+                        audioSeconds, elapsed, waitingSegments.count))
+            let text = results.map(\.text).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, !Self.isHallucination(text) {
+                appendLine(Self.natoConverted(text))
+            }
+        } catch {
+            guard gen == generation, isRunning else { return }
+            diag("whisper transcribe failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Stock phrases Whisper emits on noise/silence; not real traffic.
+    private static func isHallucination(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: " .,!?"))
+        let stock = ["thank you", "thanks for watching", "you",
+                     "[music]", "(music)", "music", "bye", "goodbye"]
+        return stock.contains(lowered)
     }
 
     /// "bravo one four" -> "B14", "five six six hotel" -> "566H".
@@ -239,5 +331,82 @@ final class Transcriber: NSObject, ObservableObject {
 
     private func diag(_ message: String) {
         appendLine("[diag] \(message)")
+    }
+}
+
+/// Energy-VAD segmenter: 16 kHz mono float32 in, per-transmission
+/// segments out. A segment starts when a 20 ms frame's RMS crosses the
+/// speech threshold (with 0.2 s of pre-roll so the first syllable is not
+/// clipped), ends after ~0.35 s of silence, and is force-cut at 8 s so
+/// a stuck-open squelch cannot produce one endless segment.
+final class Segmenter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let frameSize = 320          // 20 ms at 16 kHz
+    private let speechThreshold: Float = 0.012
+    private let silenceThreshold: Float = 0.008
+    private let silenceFramesToEnd = 18  // ~0.36 s
+    private let maxSegmentSamples = 8 * 16_000
+    private let minSegmentSamples = 6_400  // 0.4 s; shorter is a click
+    private let preRollSamples = 3_200     // 0.2 s
+
+    private var pending: [Float] = []    // partial frame remainder
+    private var preRoll: [Float] = []
+    private var current: [Float] = []
+    private var inSpeech = false
+    private var silentFrames = 0
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        pending.removeAll()
+        preRoll.removeAll()
+        current.removeAll()
+        inSpeech = false
+        silentFrames = 0
+    }
+
+    /// Returns any segments completed by this chunk of audio.
+    func append(_ samples: [Float]) -> [[Float]] {
+        lock.lock()
+        defer { lock.unlock() }
+        pending.append(contentsOf: samples)
+        var finished: [[Float]] = []
+        while pending.count >= frameSize {
+            let frame = Array(pending.prefix(frameSize))
+            pending.removeFirst(frameSize)
+            var sum: Float = 0
+            for sample in frame { sum += sample * sample }
+            let rms = sqrt(sum / Float(frameSize))
+
+            if inSpeech {
+                current.append(contentsOf: frame)
+                if rms < silenceThreshold {
+                    silentFrames += 1
+                } else {
+                    silentFrames = 0
+                }
+                if silentFrames >= silenceFramesToEnd
+                    || current.count >= maxSegmentSamples {
+                    if current.count >= minSegmentSamples {
+                        finished.append(current)
+                    }
+                    current = []
+                    inSpeech = false
+                    silentFrames = 0
+                    preRoll = []
+                }
+            } else if rms >= speechThreshold {
+                inSpeech = true
+                silentFrames = 0
+                current = preRoll + frame
+                preRoll = []
+            } else {
+                preRoll.append(contentsOf: frame)
+                if preRoll.count > preRollSamples {
+                    preRoll.removeFirst(preRoll.count - preRollSamples)
+                }
+            }
+        }
+        return finished
     }
 }

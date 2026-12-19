@@ -10,7 +10,7 @@ import Foundation
 /// 2026-12-18). URLSession with a Safari User-Agent gets a clean 200
 /// audio/mpeg, so we decode the MP3 ourselves.
 ///
-/// Output is 16 kHz mono float32 PCM: ideal for SFSpeechRecognizer and
+/// Output is 16 kHz mono float32 PCM: ideal for WhisperKit and
 /// fine for monitor playback.
 final class StreamPlayer: NSObject, URLSessionDataDelegate {
     var monitorOn = true {
@@ -31,6 +31,11 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private var converter: AudioConverterRef?
     private var stopped = false
     private var loggedFirstBuffer = false
+    /// Monitor buffers currently queued on the player node. If decoding
+    /// bursts ahead of playback (reconnect catch-up), scheduling without
+    /// a cap makes the monitor lag further and further behind live.
+    private var scheduledMonitorBuffers = 0
+    private let monitorLock = NSLock()
 
     private struct Packet {
         var data: Data
@@ -46,9 +51,11 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private var reconnectCount = 0
     private var bytesReceived = 0
     private var buffersDecoded = 0
+    // ICY metadata stripping state (some Icecast servers insert metadata
+    // blocks into the MP3 stream despite Icy-MetaData: 0).
     private var icyMetaInt = 0
     private var icyAudioRemaining = 0
-    private var icyMetaRemaining = -1
+    private var icyMetaRemaining = -1 // -1: in audio, >=0: skipping metadata
 
     init(onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
          onDiag: @escaping (String) -> Void) {
@@ -70,11 +77,13 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             onDiag("audio engine start failed: \(error.localizedDescription)")
         }
 
+        // MP3 parser.
         connect()
     }
 
     private func connect() {
         guard let url = streamURL, !stopped else { return }
+        // Fresh parser/converter per connection.
         if let converter { AudioConverterDispose(converter) }
         converter = nil
         if let streamID { AudioFileStreamClose(streamID) }
@@ -86,7 +95,6 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         icyMetaRemaining = -1
         bytesReceived = 0
 
-        // MP3 parser.
         let context = Unmanaged.passUnretained(self).toOpaque()
         let status = AudioFileStreamOpen(
             context,
@@ -110,6 +118,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         }
 
         var request = URLRequest(url: url)
+        // LiveATC 403s non-browser agents; present as Safari.
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                 + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
@@ -138,6 +147,8 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         if let streamID { AudioFileStreamClose(streamID) }
         streamID = nil
     }
+
+    // MARK: - URLSessionDataDelegate
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
@@ -174,6 +185,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         var index = data.startIndex
         while index < data.endIndex {
             if icyMetaRemaining >= 0 {
+                // Skipping a metadata block; first byte was its length/16.
                 let take = min(icyMetaRemaining, data.distance(from: index, to: data.endIndex))
                 index = data.index(index, offsetBy: take)
                 icyMetaRemaining -= take
@@ -211,6 +223,8 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             self.connect()
         }
     }
+
+    // MARK: - AudioFileStream callbacks
 
     private func handleProperty(streamID: AudioFileStreamID,
                                 propertyID: AudioFileStreamPropertyID) {
@@ -264,6 +278,8 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         drainConverter()
     }
 
+    // MARK: - Decoding
+
     private func drainConverter() {
         guard let converter, !stopped else { return }
         let capacity = 8192
@@ -316,16 +332,44 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                         + "nodePlaying=\(playerNode.isPlaying) engine=\(engine.isRunning)")
                 }
                 onBuffer(buffer)
-                // Always schedule and revive the node: after an underrun
-                // isPlaying goes false, and gating on it silenced the
-                // monitor forever after the first burst.
-                playerNode.scheduleBuffer(buffer, completionHandler: nil)
-                if !playerNode.isPlaying { playerNode.play() }
+                scheduleMonitor(buffer)
             }
             if status != noErr || frames == 0 { break }
         }
     }
 
+    /// Schedule a decoded buffer for monitor playback.
+    ///
+    /// Run #23's monitor went silent: after an underrun the player node
+    /// stops, and nothing revived it reliably. So: always schedule
+    /// (never gate on isPlaying), restart the engine if it stopped,
+    /// call play() after scheduling, and cap the queued backlog so a
+    /// decode burst cannot push the monitor seconds behind live audio.
+    private func scheduleMonitor(_ buffer: AVAudioPCMBuffer) {
+        monitorLock.lock()
+        let backlog = scheduledMonitorBuffers
+        if backlog < 40 { scheduledMonitorBuffers += 1 }
+        monitorLock.unlock()
+        guard backlog < 40 else { return }
+
+        if !engine.isRunning {
+            do {
+                try engine.start()
+                onDiag("audio engine restarted")
+            } catch {
+                onDiag("audio engine restart failed: \(error.localizedDescription)")
+            }
+        }
+        playerNode.scheduleBuffer(buffer) { [weak self] in
+            guard let self else { return }
+            self.monitorLock.lock()
+            self.scheduledMonitorBuffers = max(0, self.scheduledMonitorBuffers - 1)
+            self.monitorLock.unlock()
+        }
+        if !playerNode.isPlaying { playerNode.play() }
+    }
+
+    /// AudioConverter input callback: hand over one MP3 packet at a time.
     private func providePacket(
         ioNumberDataPackets: UnsafeMutablePointer<UInt32>,
         ioData: UnsafeMutablePointer<AudioBufferList>,
@@ -335,7 +379,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         if currentPacket == nil {
             guard !packetQueue.isEmpty else {
                 ioNumberDataPackets.pointee = 0
-                return 1
+                return 1 // no more data right now
             }
             currentPacket = packetQueue.removeFirst()
         }
