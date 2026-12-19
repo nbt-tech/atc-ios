@@ -117,12 +117,14 @@ final class Transcriber: NSObject, ObservableObject {
         lastDownloadPercent = -1
         let started = Date()
         let task = Task<WhisperKit, Error> { [weak self] in
-            let config = WhisperKitConfig(
-                model: Self.modelName,
-                verbose: false,
-                prewarm: true,
-                load: true,
-                downloadProgressCallback: { progress in
+            // WhisperKitConfig has no download-progress parameter; progress
+            // is reported by the static download(variant:progressCallback:)
+            // instead. Download (or reuse the cached copy) first, then hand
+            // the resulting folder to the config so init does not download
+            // a second time.
+            let modelFolder = try await WhisperKit.download(
+                variant: Self.modelName,
+                progressCallback: { progress in
                     let percent = Int(progress.fractionCompleted * 100)
                     Task { @MainActor [weak self] in
                         guard let self,
@@ -133,6 +135,11 @@ final class Transcriber: NSObject, ObservableObject {
                         self.status = "Whisperモデルダウンロード中 \(percent)%"
                     }
                 })
+            let config = WhisperKitConfig(
+                modelFolder: modelFolder.path,
+                verbose: false,
+                prewarm: true,
+                load: true)
             return try await WhisperKit(config)
         }
         modelLoadTask = task
