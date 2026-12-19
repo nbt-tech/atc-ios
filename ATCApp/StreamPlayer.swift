@@ -71,6 +71,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private var streamURL: URL?
     private var reconnectCount = 0
     private var bytesReceived = 0
+    private var lastLoggedCumulativeBytes: Int = 0
     private var buffersDecoded = 0
     private var lastDiagAt = Date.distantPast
     private var icyMetaInt = 0
@@ -148,6 +149,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         icyAudioRemaining = 0
         icyMetaRemaining = -1
         bytesReceived = 0
+        lastLoggedCumulativeBytes = 0
         // NOTE: agcGain / rmsEnvelope intentionally NOT reset here.
 
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -225,8 +227,11 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             icyMetaInt = value
             icyAudioRemaining = value
         }
-        onDiag("stream response: \(http?.statusCode ?? 0) \(response.mimeType ?? "-")"
-            + " icy-metaint=\(icyMetaInt)")
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type")
+            ?? response.mimeType ?? "-"
+        onDiag("stream response: HTTP \(http?.statusCode ?? 0) "
+            + "Content-Type: \(contentType) "
+            + "icy-metaint=\(icyMetaInt)")
         completionHandler(.allow)
     }
 
@@ -234,6 +239,16 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                     didReceive data: Data) {
         guard let streamID, !stopped else { return }
         bytesReceived += data.count
+        // 診断ログ: 初回1回、その後累計64KBごと
+        let shouldLog = (lastLoggedCumulativeBytes == 0 && bytesReceived > 0)
+            || (bytesReceived - lastLoggedCumulativeBytes >= 65_536)
+        if shouldLog {
+            lastLoggedCumulativeBytes = (bytesReceived / 65_536) * 65_536
+            let headHex = data.prefix(16).map { String(format: "%02x", $0) }.joined()
+            onDiag("stream data: bytes=\(data.count) cumulative=\(bytesReceived) "
+                + "head16=\(headHex)")
+        }
+
         if bytesReceived > 16_384 { reconnectCount = 0 }  // healthy again
         let audio = stripICYMetadata(data)
         guard !audio.isEmpty else { return }
