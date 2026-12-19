@@ -12,6 +12,18 @@ import Foundation
 ///
 /// Output is 16 kHz mono float32 PCM: ideal for WhisperKit and
 /// fine for monitor playback.
+///
+/// Channel handling: the converter outputs stereo and we keep the
+/// louder channel per buffer instead of downmixing. Combined LiveATC
+/// feeds carry different frequencies on L/R, so a downmix garbles
+/// simultaneous calls into each other; louder-channel selection lets
+/// one call win cleanly. Mono feeds are duplicated to both channels
+/// by the converter, so this is a no-op for them.
+///
+/// Gain: device test 2026-12-19 showed decoded peak ~0.0003 (-70 dB),
+/// far too quiet for the monitor and for Whisper/VAD. An AGC below
+/// normalizes toward peak ~0.6 with up to +40 dB, smoothed, and holds
+/// gain during silence so hiss is not pumped up between calls.
 final class StreamPlayer: NSObject, URLSessionDataDelegate {
     var monitorOn = true {
         didSet { playerNode.volume = monitorOn ? 1 : 0 }
@@ -51,6 +63,12 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private var reconnectCount = 0
     private var bytesReceived = 0
     private var buffersDecoded = 0
+    // AGC state (see header). Start at +26 dB: raw LiveATC level is
+    // consistently very low, and adapting from 1x would leave the
+    // first seconds inaudible.
+    private var agcGain: Float = 20
+    private var peakEnvelope: Float = 0
+    private var lastDiagAt = Date.distantPast
     // ICY metadata stripping state (some Icecast servers insert metadata
     // blocks into the MP3 stream despite Icy-MetaData: 0).
     private var icyMetaInt = 0
@@ -249,7 +267,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             mBytesPerPacket: 4,
             mFramesPerPacket: 1,
             mBytesPerFrame: 4,
-            mChannelsPerFrame: 1,
+            mChannelsPerFrame: 2,
             mBitsPerChannel: 32,
             mReserved: 0)
         let convStatus = AudioConverterNew(&format, &output, &converter)
@@ -283,18 +301,22 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private func drainConverter() {
         guard let converter, !stopped else { return }
         let capacity = 8192
-        let samples = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
-        defer { samples.deallocate() }
+        let samplesL = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        let samplesR = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        defer { samplesL.deallocate(); samplesR.deallocate() }
 
         for _ in 0..<64 {
             if packetQueue.isEmpty && currentPacket == nil { break }
             var ioPackets = UInt32(capacity)
-            var bufferList = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: UInt32(capacity * MemoryLayout<Float>.size),
-                    mData: UnsafeMutableRawPointer(samples)))
+            let abl = AudioBufferList.allocate(maximumBuffers: 2)
+            abl[0] = AudioBuffer(
+                mNumberChannels: 1,
+                mDataByteSize: UInt32(capacity * MemoryLayout<Float>.size),
+                mData: UnsafeMutableRawPointer(samplesL))
+            abl[1] = AudioBuffer(
+                mNumberChannels: 1,
+                mDataByteSize: UInt32(capacity * MemoryLayout<Float>.size),
+                mData: UnsafeMutableRawPointer(samplesR))
             let status = AudioConverterFillComplexBuffer(
                 converter,
                 { _, ioNumberDataPackets, ioData, outPacketDescription, userData in
@@ -311,30 +333,62 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                 },
                 Unmanaged.passUnretained(self).toOpaque(),
                 &ioPackets,
-                &bufferList,
+                abl.unsafeMutablePointer,
                 nil)
+            abl.deallocate()
             let frames = Int(ioPackets)
             if frames > 0,
                let buffer = AVAudioPCMBuffer(
                    pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(frames)),
                let channel = buffer.floatChannelData?[0] {
                 buffer.frameLength = AVAudioFrameCount(frames)
-                channel.update(from: samples, count: frames)
+                // Louder channel wins (see header).
+                var sumL: Float = 0, sumR: Float = 0
+                for i in 0..<frames {
+                    sumL += samplesL[i] * samplesL[i]
+                    sumR += samplesR[i] * samplesR[i]
+                }
+                channel.update(from: sumL >= sumR ? samplesL : samplesR,
+                               count: frames)
+                applyAGC(channel, frames: frames)
                 if !loggedFirstBuffer {
                     loggedFirstBuffer = true
                     onDiag("first decoded buffer: \(frames) frames")
                 }
                 buffersDecoded += 1
-                if buffersDecoded % 50 == 0 {
+                if Date().timeIntervalSince(lastDiagAt) >= 30 {
+                    lastDiagAt = Date()
                     var peak: Float = 0
-                    for i in 0..<frames { peak = max(peak, abs(samples[i])) }
+                    for i in 0..<frames { peak = max(peak, abs(channel[i])) }
                     onDiag("decoded buffers=\(buffersDecoded) peak=\(peak) "
+                        + "gain=\(String(format: "%.1f", agcGain))x "
                         + "nodePlaying=\(playerNode.isPlaying) engine=\(engine.isRunning)")
                 }
                 onBuffer(buffer)
                 scheduleMonitor(buffer)
             }
             if status != noErr || frames == 0 { break }
+        }
+    }
+
+    /// Automatic gain: normalize toward peak 0.6, max +40 dB (100x),
+    /// smoothed so level does not pump within a call. Gain only adapts
+    /// while signal is present and holds during silence, so background
+    /// hiss between transmissions is not amplified up to speech level.
+    /// Soft-clamps at 0.98 to avoid harsh clipping on sudden loud calls.
+    private func applyAGC(_ samples: UnsafeMutablePointer<Float>, frames: Int) {
+        var peak: Float = 0
+        for i in 0..<frames { peak = max(peak, abs(samples[i])) }
+        // Envelope: instant attack, slow decay (~seconds).
+        peakEnvelope = max(peak, peakEnvelope * 0.995)
+        if peakEnvelope > 0.0001 {
+            let desired = min(100, max(1, 0.6 / peakEnvelope))
+            // Fast attack when too loud, slow release when too quiet.
+            let rate: Float = desired < agcGain ? 0.5 : 0.05
+            agcGain += (desired - agcGain) * rate
+        }
+        for i in 0..<frames {
+            samples[i] = max(-0.98, min(0.98, samples[i] * agcGain))
         }
     }
 

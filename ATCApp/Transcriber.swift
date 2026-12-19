@@ -23,7 +23,10 @@ import WhisperKit
 final class Transcriber: NSObject, ObservableObject {
     @Published var isRunning = false
     @Published var status = "停止中"
-    @Published var lines: [String] = []
+    /// Transcript only (timestamped lines), shown in the main tab.
+    @Published var transcriptLines: [String] = []
+    /// Diagnostic log, kept separate so it cannot bury the transcript.
+    @Published var diagLines: [String] = []
     @Published var partial = ""
     @Published var levelDB: Double = -80
     @Published var monitorOn = true {
@@ -101,7 +104,8 @@ final class Transcriber: NSObject, ObservableObject {
     }
 
     func clearLog() {
-        lines.removeAll()
+        transcriptLines.removeAll()
+        diagLines.removeAll()
         partial = ""
     }
 
@@ -277,7 +281,7 @@ final class Transcriber: NSObject, ObservableObject {
             let text = results.map(\.text).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty, !Self.isHallucination(text) {
-                appendLine(Self.natoConverted(text))
+                appendTranscript(Self.natoConverted(text))
             }
         } catch {
             guard gen == generation, isRunning else { return }
@@ -290,8 +294,9 @@ final class Transcriber: NSObject, ObservableObject {
         let lowered = text.lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: " .,!?"))
         let stock = ["thank you", "thanks for watching", "you",
-                     "[music]", "(music)", "music", "bye", "goodbye"]
-        return stock.contains(lowered)
+                     "[music]", "(music)", "music", "bye", "goodbye",
+                     "[inaudible]", "(inaudible)", "inaudible"]
+        return stock.contains(lowered) || lowered.hasPrefix("[")
     }
 
     /// "bravo one four" -> "B14", "five six six hotel" -> "566H".
@@ -330,31 +335,36 @@ final class Transcriber: NSObject, ObservableObject {
         return out.joined(separator: " ")
     }
 
-    private func appendLine(_ text: String) {
+    private func appendTranscript(_ text: String) {
         let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        lines.append("[\(time)] \(text)")
-        if lines.count > 500 { lines.removeFirst(lines.count - 500) }
+        transcriptLines.append("[\(time)] \(text)")
+        if transcriptLines.count > 500 {
+            transcriptLines.removeFirst(transcriptLines.count - 500)
+        }
     }
 
     private func diag(_ message: String) {
-        appendLine("[diag] \(message)")
+        let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        diagLines.append("[\(time)] [diag] \(message)")
+        if diagLines.count > 500 { diagLines.removeFirst(diagLines.count - 500) }
     }
 }
 
-/// Energy-VAD segmenter: 16 kHz mono float32 in, per-transmission
+/// Energy-VAD segmenter: 16 kHz mono float32 in (AGC-normalized by
+/// StreamPlayer, hence thresholds around 0.01-0.02), per-transmission
 /// segments out. A segment starts when a 20 ms frame's RMS crosses the
-/// speech threshold (with 0.2 s of pre-roll so the first syllable is not
+/// speech threshold (with 0.35 s of pre-roll so the first syllable is not
 /// clipped), ends after ~0.35 s of silence, and is force-cut at 8 s so
 /// a stuck-open squelch cannot produce one endless segment.
 final class Segmenter: @unchecked Sendable {
     private let lock = NSLock()
     private let frameSize = 320          // 20 ms at 16 kHz
-    private let speechThreshold: Float = 0.012
-    private let silenceThreshold: Float = 0.008
+    private let speechThreshold: Float = 0.02
+    private let silenceThreshold: Float = 0.012
     private let silenceFramesToEnd = 18  // ~0.36 s
     private let maxSegmentSamples = 8 * 16_000
-    private let minSegmentSamples = 6_400  // 0.4 s; shorter is a click
-    private let preRollSamples = 3_200     // 0.2 s
+    private let minSegmentSamples = 4_000  // 0.25 s; short calls like "roger" count
+    private let preRollSamples = 5_600     // 0.35 s, keeps first syllable
 
     private var pending: [Float] = []    // partial frame remainder
     private var preRoll: [Float] = []
