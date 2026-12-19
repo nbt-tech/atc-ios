@@ -150,6 +150,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         icyMetaRemaining = -1
         bytesReceived = 0
         lastLoggedCumulativeBytes = 0
+        jitterLock.locked { jitter.removeAll() }
         // NOTE: agcGain / rmsEnvelope intentionally NOT reset here.
 
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -229,9 +230,15 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         }
         let contentType = http?.value(forHTTPHeaderField: "Content-Type")
             ?? response.mimeType ?? "-"
-        onDiag("stream response: HTTP \(http?.statusCode ?? 0) "
+        let statusCode = http?.statusCode ?? 0
+        onDiag("stream response: HTTP \(statusCode) "
             + "Content-Type: \(contentType) "
             + "icy-metaint=\(icyMetaInt)")
+        // 404 や非audio/mpeg はデコーダへ渡さず破棄して再接続へ
+        if !(200...299).contains(statusCode) || !contentType.hasPrefix("audio/mpeg") {
+            completionHandler(.cancel)
+            return
+        }
         completionHandler(.allow)
     }
 
@@ -452,15 +459,24 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         lastPrePeak = peak
         let rms = sqrt(sum / Float(frames))
         let dt = Float(frames) / 16_000
+
+        // ノイズゲート: 無音/極小レベル時はゲイン更新をスキップして爆音化を防ぐ
+        if peak < 0.000_1 {
+            var postPeak: Float = 0
+            for i in 0..<frames {
+                samples[i] = max(-0.98, min(0.98, samples[i] * agcGain))
+                postPeak = max(postPeak, abs(samples[i]))
+            }
+            lastPostPeak = postPeak
+            return
+        }
+
         if rms > 0.000_05 {
-            // Envelope: ~0.2 s attack, ~2 s release.
             let tau: Float = rms > rmsEnvelope ? 0.2 : 2.0
             let alpha = 1 - exp(-dt / tau)
             rmsEnvelope += (rms - rmsEnvelope) * alpha
             if rmsEnvelope > 0.000_05 {
-                let desired = min(1000, max(1, 0.12 / rmsEnvelope))
-                // Gain moves in log domain: fast up (recover level),
-                // moderate down (avoid pumping within a call).
+                let desired = min(4.0, max(1, 0.12 / rmsEnvelope))  // 上限4x (+12dB)
                 let rate: Float = desired > agcGain ? 0.35 : 0.08
                 agcGain *= pow(desired / agcGain, rate)
             }
