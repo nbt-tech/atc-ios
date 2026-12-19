@@ -308,7 +308,16 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         for _ in 0..<64 {
             if packetQueue.isEmpty && currentPacket == nil { break }
             var ioPackets = UInt32(capacity)
-            let abl = AudioBufferList.allocate(maximumBuffers: 2)
+            // AudioBufferList has room for one AudioBuffer inline; allocate
+            // raw storage for the second. (AudioBufferList.allocate's
+            // UnsafeMutableAudioBufferListPointer has no deallocate().)
+            let ablRaw = UnsafeMutableRawPointer.allocate(
+                byteCount: MemoryLayout<AudioBufferList>.size
+                    + MemoryLayout<AudioBuffer>.size,
+                alignment: MemoryLayout<AudioBufferList>.alignment)
+            let ablPointer = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
+            ablPointer.pointee.mNumberBuffers = 2
+            let abl = UnsafeMutableAudioBufferListPointer(ablPointer)
             abl[0] = AudioBuffer(
                 mNumberChannels: 1,
                 mDataByteSize: UInt32(capacity * MemoryLayout<Float>.size),
@@ -333,9 +342,9 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                 },
                 Unmanaged.passUnretained(self).toOpaque(),
                 &ioPackets,
-                abl.unsafeMutablePointer,
+                ablPointer,
                 nil)
-            abl.deallocate()
+            ablRaw.deallocate()
             let frames = Int(ioPackets)
             if frames > 0,
                let buffer = AVAudioPCMBuffer(
