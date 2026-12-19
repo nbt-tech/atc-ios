@@ -58,6 +58,27 @@ final class Transcriber: NSObject, ObservableObject {
     private var inferenceBusy = false
 
     private static let modelName = "small.en"
+    private static var promptDiagLogged = false
+
+    /// Per-segment level normalization before Whisper: whatever the
+    /// stream AGC did, the model always sees speech RMS ~0.15.
+    /// Device log 2026-12-19 showed gain collapsing to 1.7x on a
+    /// -68 dBFS feed, starving both VAD and the model; this makes
+    /// transcription level independent of AGC state.
+    private static func normalized(_ segment: [Float]) -> [Float] {
+        guard !segment.isEmpty else { return segment }
+        var sum: Float = 0
+        var peak: Float = 0
+        for sample in segment {
+            sum += sample * sample
+            peak = max(peak, abs(sample))
+        }
+        let rms = sqrt(sum / Float(segment.count))
+        guard rms > 0.000_1, peak > 0 else { return segment }
+        let gain = min(0.15 / rms, 0.95 / peak, 50)
+        guard gain > 1.2 || gain < 0.8 else { return segment }
+        return segment.map { max(-0.98, min(0.98, $0 * gain)) }
+    }
     private static let atcPrompt =
         "Tokyo Tower, Japan Air 558, All Nippon 118, runway 34 right, "
         + "cleared to land, cleared for takeoff, line up and wait, "
@@ -268,12 +289,22 @@ final class Transcriber: NSObject, ObservableObject {
             options.promptTokens = tokenizer
                 .encode(text: Self.atcPrompt)
                 .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+            if !Self.promptDiagLogged {
+                Self.promptDiagLogged = true
+                diag("atc prompt tokens=\(options.promptTokens?.count ?? 0)")
+            }
         }
+        // ATC audio is noisy and clipped; relax the stock rejection
+        // thresholds so real calls are not dropped as no-speech, while
+        // the hallucination filter below catches stock phrases.
+        options.noSpeechThreshold = 0.7
+        options.compressionRatioThreshold = 2.6
+        options.logProbThreshold = -1.2
         let audioSeconds = Double(segment.count) / 16_000
         let started = Date()
         do {
             let results = try await pipe.transcribe(
-                audioArray: segment, decodeOptions: options)
+                audioArray: Self.normalized(segment), decodeOptions: options)
             let elapsed = Date().timeIntervalSince(started)
             guard gen == generation, isRunning else { return }
             diag(String(format: "whisper segment audio=%.1fs inference=%.2fs queue=%d",
@@ -359,18 +390,21 @@ final class Transcriber: NSObject, ObservableObject {
 final class Segmenter: @unchecked Sendable {
     private let lock = NSLock()
     private let frameSize = 320          // 20 ms at 16 kHz
-    private let speechThreshold: Float = 0.02
-    private let silenceThreshold: Float = 0.012
+    private let speechThreshold: Float = 0.008
+    private let silenceThreshold: Float = 0.005
     private let silenceFramesToEnd = 18  // ~0.36 s
     private let maxSegmentSamples = 8 * 16_000
     private let minSegmentSamples = 4_000  // 0.25 s; short calls like "roger" count
-    private let preRollSamples = 5_600     // 0.35 s, keeps first syllable
+    private let preRollSamples = 8_000     // 0.5 s, keeps first syllable
 
     private var pending: [Float] = []    // partial frame remainder
     private var preRoll: [Float] = []
     private var current: [Float] = []
     private var inSpeech = false
     private var silentFrames = 0
+    /// Adaptive hiss floor: AGC can raise between-call hiss near the
+    /// fixed threshold, so speech must also clear 3x the recent floor.
+    private var noiseFloor: Float = 0.001
 
     func reset() {
         lock.lock()
@@ -397,7 +431,7 @@ final class Segmenter: @unchecked Sendable {
 
             if inSpeech {
                 current.append(contentsOf: frame)
-                if rms < silenceThreshold {
+                if rms < max(silenceThreshold, noiseFloor * 2) {
                     silentFrames += 1
                 } else {
                     silentFrames = 0
@@ -412,12 +446,14 @@ final class Segmenter: @unchecked Sendable {
                     silentFrames = 0
                     preRoll = []
                 }
-            } else if rms >= speechThreshold {
+            } else if rms >= max(speechThreshold, noiseFloor * 3) {
                 inSpeech = true
                 silentFrames = 0
                 current = preRoll + frame
                 preRoll = []
             } else {
+                // Track hiss floor slowly downward, faster upward.
+                noiseFloor += (rms - noiseFloor) * (rms < noiseFloor ? 0.02 : 0.002)
                 preRoll.append(contentsOf: frame)
                 if preRoll.count > preRollSamples {
                     preRoll.removeFirst(preRoll.count - preRollSamples)

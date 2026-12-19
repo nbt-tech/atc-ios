@@ -3,27 +3,41 @@ import AVFoundation
 import Foundation
 
 /// Streams an Icecast MP3 feed with URLSession and decodes it with
-/// AudioFileStream + AudioConverter, bypassing AVPlayer entirely.
+/// AudioFileStream + AudioConverter, bypassing AVPlayer entirely
+/// (AVPlayer reaches readyToPlay on LiveATC but produces no sound and
+/// exposes no audio track; verified on device 2026-12-18).
 ///
-/// Why not AVPlayer: on LiveATC it reaches readyToPlay with rate 1.0 but
-/// produces no sound and exposes no audio track to tap (verified on device
-/// 2026-12-18). URLSession with a Safari User-Agent gets a clean 200
-/// audio/mpeg, so we decode the MP3 ourselves.
+/// Robustness overhaul 2026-12-19, after device log showed the stream
+/// dropping after ~50 s, a ~3 s reconnect gap cutting the monitor, and
+/// AGC gain collapsing from 24x to 1.7x leaving audio near-silent:
 ///
-/// Output is 16 kHz mono float32 PCM: ideal for WhisperKit and
-/// fine for monitor playback.
+/// 1. Timeouts: URLSession's default request timeout is hostile to an
+///    endless Icecast response. Request/resource timeouts are set very
+///    large, cache is bypassed, and reconnect backoff starts at 0.3 s
+///    (the old formula waited 2 s before the first retry).
+/// 2. Jitter buffer: decoded PCM goes into a ring buffer and a consumer
+///    emits fixed 100 ms chunks at real-time rate to both the monitor
+///    and the transcription VAD, starting after ~3 s is buffered.
+///    Reconnect gaps shorter than the buffer are inaudible; longer
+///    gaps emit clean silence (so VAD closes segments instead of
+///    stitching garbage across the hole). Icecast's burst-on-connect
+///    refills the buffer after each reconnect; excess backlog is
+///    trimmed to stay near-live. Deliberately no dual-connection
+///    rotation: a second Icecast connection starts with a burst of
+///    already-heard audio, which would duplicate transcript lines;
+///    jitter + fast reconnect solves the audible problem without that.
+/// 3. AGC: RMS-based (not peak — one click used to slam the old
+///    peak-envelope AGC down and its 0.995/buffer decay took minutes
+///    to recover), time-based smoothing, cap raised to +60 dB because
+///    raw feed peak is ~0.0004 (-68 dBFS; the old +40 dB cap could not
+///    reach usable level), gain persists across reconnects, and attack
+///    recovers within a few hundred ms. Diag labels pre/post peak.
+/// 4. Decode chunk reduced 8192 -> 2048 frames (128 ms) so AGC, VAD
+///    and monitor scheduling react at a finer grain.
 ///
-/// Channel handling: the converter outputs stereo and we keep the
-/// louder channel per buffer instead of downmixing. Combined LiveATC
-/// feeds carry different frequencies on L/R, so a downmix garbles
-/// simultaneous calls into each other; louder-channel selection lets
-/// one call win cleanly. Mono feeds are duplicated to both channels
-/// by the converter, so this is a no-op for them.
-///
-/// Gain: device test 2026-12-19 showed decoded peak ~0.0003 (-70 dB),
-/// far too quiet for the monitor and for Whisper/VAD. An AGC below
-/// normalizes toward peak ~0.6 with up to +40 dB, smoothed, and holds
-/// gain during silence so hiss is not pumped up between calls.
+/// Channel handling: converter outputs stereo, louder channel per
+/// buffer wins (combined feeds carry different frequencies on L/R;
+/// downmixing garbles simultaneous calls). Mono feeds duplicate.
 final class StreamPlayer: NSObject, URLSessionDataDelegate {
     var monitorOn = true {
         didSet { playerNode.volume = monitorOn ? 1 : 0 }
@@ -43,9 +57,6 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private var converter: AudioConverterRef?
     private var stopped = false
     private var loggedFirstBuffer = false
-    /// Monitor buffers currently queued on the player node. If decoding
-    /// bursts ahead of playback (reconnect catch-up), scheduling without
-    /// a cap makes the monitor lag further and further behind live.
     private var scheduledMonitorBuffers = 0
     private let monitorLock = NSLock()
 
@@ -56,24 +67,34 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private var packetQueue: [Packet] = []
     private var currentPacket: Packet?
     private var currentDesc = AudioStreamPacketDescription()
-    /// Retains the packet bytes the converter is reading; the raw pointer
-    /// handed out in providePacket must stay valid until the next packet.
     private var retainedPacketData: Data?
     private var streamURL: URL?
     private var reconnectCount = 0
     private var bytesReceived = 0
     private var buffersDecoded = 0
-    // AGC state (see header). Start at +26 dB: raw LiveATC level is
-    // consistently very low, and adapting from 1x would leave the
-    // first seconds inaudible.
-    private var agcGain: Float = 20
-    private var peakEnvelope: Float = 0
     private var lastDiagAt = Date.distantPast
-    // ICY metadata stripping state (some Icecast servers insert metadata
-    // blocks into the MP3 stream despite Icy-MetaData: 0).
     private var icyMetaInt = 0
     private var icyAudioRemaining = 0
-    private var icyMetaRemaining = -1 // -1: in audio, >=0: skipping metadata
+    private var icyMetaRemaining = -1
+
+    // MARK: AGC state (persists across reconnects by design)
+    private var agcGain: Float = 200          // ~+46 dB starting point
+    private var rmsEnvelope: Float = 0        // smoothed speech RMS (pre-gain)
+    private var lastPrePeak: Float = 0
+    private var lastPostPeak: Float = 0
+
+    // MARK: Jitter buffer
+    private let jitterLock = NSLock()
+    private var jitter: [Float] = []
+    private var jitterStarted = false
+    private var jitterStartedAt = Date()
+    private var underrunCount = 0
+    private var lastUnderrunDiagAt = Date.distantPast
+    private var consumerTimer: DispatchSourceTimer?
+    private let consumerQueue = DispatchQueue(label: "atc.jitter-consumer")
+    private let prebufferSamples = 3 * 16_000     // start after 3 s buffered
+    private let maxJitterSamples = 8 * 16_000     // trim backlog beyond 8 s
+    private let emitSamples = 1_600               // 100 ms chunks
 
     init(onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
          onDiag: @escaping (String) -> Void) {
@@ -84,7 +105,6 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
 
     func start(url: URL) {
         streamURL = url
-        // Monitor playback graph.
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: outputFormat)
         playerNode.volume = monitorOn ? 1 : 0
@@ -94,14 +114,30 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         } catch {
             onDiag("audio engine start failed: \(error.localizedDescription)")
         }
-
-        // MP3 parser.
+        startConsumer()
         connect()
     }
 
+    func stop() {
+        stopped = true
+        consumerTimer?.cancel()
+        consumerTimer = nil
+        task?.cancel()
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        playerNode.stop()
+        engine.stop()
+        if let converter { AudioConverterDispose(converter) }
+        converter = nil
+        if let streamID { AudioFileStreamClose(streamID) }
+        streamID = nil
+    }
+
+    // MARK: - Connection
+
     private func connect() {
         guard let url = streamURL, !stopped else { return }
-        // Fresh parser/converter per connection.
         if let converter { AudioConverterDispose(converter) }
         converter = nil
         if let streamID { AudioFileStreamClose(streamID) }
@@ -112,6 +148,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         icyAudioRemaining = 0
         icyMetaRemaining = -1
         bytesReceived = 0
+        // NOTE: agcGain / rmsEnvelope intentionally NOT reset here.
 
         let context = Unmanaged.passUnretained(self).toOpaque()
         let status = AudioFileStreamOpen(
@@ -132,10 +169,13 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             &streamID)
         if status != noErr {
             onDiag("AudioFileStreamOpen failed: \(status)")
+            scheduleReconnect()
             return
         }
 
         var request = URLRequest(url: url)
+        request.timeoutInterval = 3600
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         // LiveATC 403s non-browser agents; present as Safari.
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -143,27 +183,35 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             forHTTPHeaderField: "User-Agent")
         request.setValue("https://www.liveatc.net/", forHTTPHeaderField: "Referer")
         request.setValue("0", forHTTPHeaderField: "Icy-MetaData")
+        request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
+        request.setValue("keep-alive", forHTTPHeaderField: "Connection")
+
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 3600
+        config.timeoutIntervalForResource = 86_400
+        config.waitsForConnectivity = true
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 2
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         let session = URLSession(
-            configuration: .default, delegate: self, delegateQueue: queue)
+            configuration: config, delegate: self, delegateQueue: queue)
         self.session = session
         task = session.dataTask(with: request)
         task?.resume()
     }
 
-    func stop() {
-        stopped = true
-        task?.cancel()
-        task = nil
-        session?.invalidateAndCancel()
-        session = nil
-        playerNode.stop()
-        engine.stop()
-        if let converter { AudioConverterDispose(converter) }
-        converter = nil
-        if let streamID { AudioFileStreamClose(streamID) }
-        streamID = nil
+    private func scheduleReconnect() {
+        guard !stopped else { return }
+        reconnectCount += 1
+        // Fast first retry: drops are a known LiveATC pattern and the
+        // jitter buffer covers a few seconds; don't waste them waiting.
+        let delay = min(4.0, 0.3 * pow(2.0, Double(reconnectCount - 1)))
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.connect()
+        }
     }
 
     // MARK: - URLSessionDataDelegate
@@ -186,6 +234,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                     didReceive data: Data) {
         guard let streamID, !stopped else { return }
         bytesReceived += data.count
+        if bytesReceived > 16_384 { reconnectCount = 0 }  // healthy again
         let audio = stripICYMetadata(data)
         guard !audio.isEmpty else { return }
         let status = audio.withUnsafeBytes { raw -> OSStatus in
@@ -203,7 +252,6 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         var index = data.startIndex
         while index < data.endIndex {
             if icyMetaRemaining >= 0 {
-                // Skipping a metadata block; first byte was its length/16.
                 let take = min(icyMetaRemaining, data.distance(from: index, to: data.endIndex))
                 index = data.index(index, offsetBy: take)
                 icyMetaRemaining -= take
@@ -231,15 +279,11 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
         guard !stopped else { return }
-        reconnectCount += 1
+        let buffered = jitterLock.locked { jitter.count } / 16_000
         onDiag("stream ended: \(error?.localizedDescription ?? "closed")"
-            + " (bytes=\(bytesReceived), buffers=\(buffersDecoded))"
-            + " reconnecting #\(reconnectCount)")
-        let delay = min(15.0, 1.0 * pow(2.0, Double(min(reconnectCount, 4))))
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, !self.stopped else { return }
-            self.connect()
-        }
+            + " (bytes=\(bytesReceived), buffers=\(buffersDecoded),"
+            + " jitter=\(buffered)s) reconnecting")
+        scheduleReconnect()
     }
 
     // MARK: - AudioFileStream callbacks
@@ -256,7 +300,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             return
         }
         onDiag("stream format: \(Int(format.mSampleRate)) Hz, "
-            + "\(format.mChannelsPerFrame) ch, formatID \(format.mFormatID)")
+            + "\(format.mChannelsPerFrame) ch")
 
         var output = AudioStreamBasicDescription(
             mSampleRate: 16_000,
@@ -300,17 +344,14 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
 
     private func drainConverter() {
         guard let converter, !stopped else { return }
-        let capacity = 8192
+        let capacity = 2048
         let samplesL = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
         let samplesR = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
         defer { samplesL.deallocate(); samplesR.deallocate() }
 
-        for _ in 0..<64 {
+        for _ in 0..<256 {
             if packetQueue.isEmpty && currentPacket == nil { break }
             var ioPackets = UInt32(capacity)
-            // AudioBufferList has room for one AudioBuffer inline; allocate
-            // raw storage for the second. (AudioBufferList.allocate's
-            // UnsafeMutableAudioBufferListPointer has no deallocate().)
             let ablRaw = UnsafeMutableRawPointer.allocate(
                 byteCount: MemoryLayout<AudioBufferList>.size
                     + MemoryLayout<AudioBuffer>.size,
@@ -346,20 +387,17 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                 nil)
             ablRaw.deallocate()
             let frames = Int(ioPackets)
-            if frames > 0,
-               let buffer = AVAudioPCMBuffer(
-                   pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(frames)),
-               let channel = buffer.floatChannelData?[0] {
-                buffer.frameLength = AVAudioFrameCount(frames)
+            if frames > 0 {
                 // Louder channel wins (see header).
                 var sumL: Float = 0, sumR: Float = 0
                 for i in 0..<frames {
                     sumL += samplesL[i] * samplesL[i]
                     sumR += samplesR[i] * samplesR[i]
                 }
-                channel.update(from: sumL >= sumR ? samplesL : samplesR,
-                               count: frames)
-                applyAGC(channel, frames: frames)
+                let chosen = sumL >= sumR ? samplesL : samplesR
+                var samples = Array(
+                    UnsafeBufferPointer(start: chosen, count: frames))
+                applyAGC(&samples)
                 if !loggedFirstBuffer {
                     loggedFirstBuffer = true
                     onDiag("first decoded buffer: \(frames) frames")
@@ -367,53 +405,143 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
                 buffersDecoded += 1
                 if Date().timeIntervalSince(lastDiagAt) >= 30 {
                     lastDiagAt = Date()
-                    var peak: Float = 0
-                    for i in 0..<frames { peak = max(peak, abs(channel[i])) }
-                    onDiag("decoded buffers=\(buffersDecoded) peak=\(peak) "
-                        + "gain=\(String(format: "%.1f", agcGain))x "
-                        + "nodePlaying=\(playerNode.isPlaying) engine=\(engine.isRunning)")
+                    let buffered = jitterLock.locked { jitter.count } / 16_000
+                    onDiag(String(
+                        format: "decoded buffers=%d prePeak=%.5f postPeak=%.3f "
+                            + "gain=%.0fx (%.0fdB) jitter=%ds nodePlaying=%@",
+                        buffersDecoded, lastPrePeak, lastPostPeak,
+                        agcGain, 20 * log10(Double(agcGain)), buffered,
+                        playerNode.isPlaying ? "true" : "false"))
                 }
-                onBuffer(buffer)
-                scheduleMonitor(buffer)
+                enqueueJitter(samples)
             }
             if status != noErr || frames == 0 { break }
         }
     }
 
-    /// Automatic gain: normalize toward peak 0.6, max +40 dB (100x),
-    /// smoothed so level does not pump within a call. Gain only adapts
-    /// while signal is present and holds during silence, so background
-    /// hiss between transmissions is not amplified up to speech level.
-    /// Soft-clamps at 0.98 to avoid harsh clipping on sudden loud calls.
-    private func applyAGC(_ samples: UnsafeMutablePointer<Float>, frames: Int) {
+    /// RMS-based AGC. Target speech RMS ~0.12 post-gain, cap +60 dB.
+    /// Envelope smoothing is time-based (per-sample-duration), attack
+    /// fast / release slower, and adaptation only happens when signal
+    /// is plausibly speech (pre-gain RMS above the hiss floor), so
+    /// silence does not pump gain to the cap and a single click cannot
+    /// collapse it (RMS of a click over 128 ms is small).
+    private func applyAGC(_ samples: inout [Float]) {
+        let frames = samples.count
+        guard frames > 0 else { return }
+        var sum: Float = 0
         var peak: Float = 0
-        for i in 0..<frames { peak = max(peak, abs(samples[i])) }
-        // Envelope: instant attack, slow decay (~seconds).
-        peakEnvelope = max(peak, peakEnvelope * 0.995)
-        if peakEnvelope > 0.0001 {
-            let desired = min(100, max(1, 0.6 / peakEnvelope))
-            // Fast attack when too loud, slow release when too quiet.
-            let rate: Float = desired < agcGain ? 0.5 : 0.05
-            agcGain += (desired - agcGain) * rate
+        for s in samples {
+            sum += s * s
+            peak = max(peak, abs(s))
         }
+        lastPrePeak = peak
+        let rms = sqrt(sum / Float(frames))
+        let dt = Float(frames) / 16_000
+        if rms > 0.000_05 {
+            // Envelope: ~0.2 s attack, ~2 s release.
+            let tau: Float = rms > rmsEnvelope ? 0.2 : 2.0
+            let alpha = 1 - exp(-dt / tau)
+            rmsEnvelope += (rms - rmsEnvelope) * alpha
+            if rmsEnvelope > 0.000_05 {
+                let desired = min(1000, max(1, 0.12 / rmsEnvelope))
+                // Gain moves in log domain: fast up (recover level),
+                // moderate down (avoid pumping within a call).
+                let rate: Float = desired > agcGain ? 0.35 : 0.08
+                agcGain *= pow(desired / agcGain, rate)
+            }
+        }
+        var postPeak: Float = 0
         for i in 0..<frames {
             samples[i] = max(-0.98, min(0.98, samples[i] * agcGain))
+            postPeak = max(postPeak, abs(samples[i]))
         }
+        lastPostPeak = postPeak
     }
 
-    /// Schedule a decoded buffer for monitor playback.
-    ///
-    /// Run #23's monitor went silent: after an underrun the player node
-    /// stops, and nothing revived it reliably. So: always schedule
-    /// (never gate on isPlaying), restart the engine if it stopped,
-    /// call play() after scheduling, and cap the queued backlog so a
-    /// decode burst cannot push the monitor seconds behind live audio.
+    // MARK: - Jitter buffer consumer
+
+    private func enqueueJitter(_ samples: [Float]) {
+        jitterLock.lock()
+        jitter.append(contentsOf: samples)
+        if jitter.count > maxJitterSamples {
+            // Burst backlog: drop oldest to stay near-live.
+            jitter.removeFirst(jitter.count - 5 * 16_000)
+        }
+        jitterLock.unlock()
+    }
+
+    private func startConsumer() {
+        jitterStartedAt = Date()
+        let timer = DispatchSource.makeTimerSource(queue: consumerQueue)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1, leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in self?.consumeTick() }
+        timer.resume()
+        consumerTimer = timer
+    }
+
+    private func consumeTick() {
+        guard !stopped else { return }
+        jitterLock.lock()
+        if !jitterStarted {
+            let waited = Date().timeIntervalSince(jitterStartedAt)
+            if jitter.count >= prebufferSamples || waited > 6 {
+                jitterStarted = true
+                let seconds = Double(jitter.count) / 16_000
+                jitterLock.unlock()
+                onDiag(String(format: "jitter playback started (buffered %.1fs)", seconds))
+                return
+            }
+            jitterLock.unlock()
+            return
+        }
+        var chunk: [Float]
+        if jitter.count >= emitSamples {
+            chunk = Array(jitter.prefix(emitSamples))
+            jitter.removeFirst(emitSamples)
+        } else {
+            // Underrun: emit clean silence so monitor/VAD see a gap,
+            // not a stitch. Keep whatever partial audio exists at the
+            // head of the chunk.
+            chunk = jitter + [Float](repeating: 0, count: emitSamples - jitter.count)
+            jitter.removeAll()
+            underrunCount += 1
+        }
+        let underruns = underrunCount
+        jitterLock.unlock()
+
+        if underruns > 0, Date().timeIntervalSince(lastUnderrunDiagAt) >= 10 {
+            // Only report if this tick actually underran recently;
+            // count is cumulative, so gate on chunk being mostly silence.
+            let peak = chunk.reduce(Float(0)) { max($0, abs($1)) }
+            if peak == 0 {
+                lastUnderrunDiagAt = Date()
+                onDiag("jitter underrun x\(underruns) (emitting silence)")
+            }
+        }
+
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: outputFormat,
+            frameCapacity: AVAudioFrameCount(emitSamples)),
+            let channel = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(emitSamples)
+        chunk.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                channel.update(from: base, count: emitSamples)
+            }
+        }
+        onBuffer(buffer)
+        scheduleMonitor(buffer)
+    }
+
+    /// Schedule a chunk for monitor playback. Always schedule (never
+    /// gate on isPlaying — after an underrun the node stops and must
+    /// be revived), restart engine if needed, cap backlog.
     private func scheduleMonitor(_ buffer: AVAudioPCMBuffer) {
         monitorLock.lock()
         let backlog = scheduledMonitorBuffers
-        if backlog < 40 { scheduledMonitorBuffers += 1 }
+        if backlog < 30 { scheduledMonitorBuffers += 1 }
         monitorLock.unlock()
-        guard backlog < 40 else { return }
+        guard backlog < 30 else { return }
 
         if !engine.isRunning {
             do {
@@ -442,7 +570,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         if currentPacket == nil {
             guard !packetQueue.isEmpty else {
                 ioNumberDataPackets.pointee = 0
-                return 1 // no more data right now
+                return 1
             }
             currentPacket = packetQueue.removeFirst()
         }
@@ -461,5 +589,13 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
             mutating: (retainedPacketData! as NSData).bytes)
         outPacketDescription?.pointee = withUnsafeMutablePointer(to: &currentDesc) { $0 }
         return noErr
+    }
+}
+
+extension NSLock {
+    func locked<T>(_ body: () -> T) -> T {
+        lock()
+        defer { unlock() }
+        return body()
     }
 }
