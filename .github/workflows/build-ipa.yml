@@ -73,3 +73,81 @@ jobs:
         with:
           name: ATCApp-unsigned-ipa
           path: ATCApp-unsigned.ipa
+
+  # Launch/UI smoke test in the iOS simulator so UI changes can be
+  # checked from CI artifacts (screenshot + log) without a physical
+  # device. Non-blocking: failures here never fail the IPA build.
+  # Note: the WhisperKit model (~500MB) only downloads after tapping
+  # 受信開始, which this check does not do; it verifies launch + UI.
+  simulator-check:
+    runs-on: macos-15
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate app icon
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow
+          python3 scripts/make_icon.py
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project ATCApp.xcodeproj \
+            -scheme ATCApp \
+            -derivedDataPath build-sim
+
+      - name: Build for simulator
+        run: |
+          xcodebuild \
+            -project ATCApp.xcodeproj \
+            -scheme ATCApp \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Boot simulator, install, launch, screenshot
+        run: |
+          set -x
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          data=json.load(sys.stdin)
+          for runtime, devices in data['devices'].items():
+              if 'iOS' not in runtime: continue
+              for d in devices:
+                  if d.get('isAvailable') and 'iPhone' in d['name']:
+                      print(d['udid']); raise SystemExit
+          ")
+          echo "Simulator UDID: $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          APP_PATH=$(find build-sim/Build/Products -name 'ATCApp.app' -path '*iphonesimulator*' | head -1)
+          echo "App: $APP_PATH"
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl launch "$UDID" com.example.atcapp
+          sleep 8
+          xcrun simctl io "$UDID" screenshot simulator-screenshot.png
+          xcrun simctl spawn "$UDID" log show --last 3m \
+            --predicate 'process == "ATCApp"' > simulator-log.txt 2>&1 || true
+          ls -lh simulator-screenshot.png simulator-log.txt
+
+      - name: Upload simulator artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-check
+          path: |
+            simulator-screenshot.png
+            simulator-log.txt
+          if-no-files-found: ignore
