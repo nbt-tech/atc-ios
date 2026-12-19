@@ -80,11 +80,8 @@ final class Transcriber: NSObject, ObservableObject {
         return segment.map { max(-0.98, min(0.98, $0 * gain)) }
     }
     private static let atcPrompt =
-        "Tokyo Tower, Japan Air 558, All Nippon 118, runway 34 right, "
-        + "cleared to land, cleared for takeoff, line up and wait, "
-        + "contact ground 121.85, squawk 2000, descend and maintain "
-        + "8000, climb flight level 240, heading 270, speed 210 knots, "
-        + "QNH 1013, roger, wilco, affirm, negative."
+        "ATC radio, runway, heading, altitude, cleared, taxi, contact, roger, "
+        + "wilco, affirm, negative, stand by, say again, maintain, climb, descend."
 
     // MARK: - Public control
 
@@ -294,12 +291,12 @@ final class Transcriber: NSObject, ObservableObject {
                 diag("atc prompt tokens=\(options.promptTokens?.count ?? 0)")
             }
         }
-        // ATC audio is noisy and clipped; tighten no-speech / log-prob
-        // thresholds so noise/silence segments are less likely to be
-        // recognized as speech.
-        options.noSpeechThreshold = 0.55
+        // ATC audio is noisy and clipped; keep no-speech threshold high
+        // so silence/noise segments are rejected, but allow log-prob down
+        // to -1.3 so faint real calls are not dropped.
+        options.noSpeechThreshold = 0.65
         options.compressionRatioThreshold = 2.6
-        options.logProbThreshold = -1.0
+        options.logProbThreshold = -1.3
         let audioSeconds = Double(segment.count) / 16_000
         let started = Date()
         do {
@@ -326,8 +323,9 @@ final class Transcriber: NSObject, ObservableObject {
         let lowered = text.lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: " .,!?"))
 
-        // 既知のストックフレーズ
-        let stock = ["thank you", "thanks for watching", "you",
+        // 既知のストックフレーズ・動画定型句（Whisper がノイズ/無音時に出すゴミ出力）
+        let stock = ["thank you", "thanks for watching", "see you next time",
+                     "see you next", "next time", "you",
                      "[music]", "(music)", "music", "bye", "goodbye",
                      "[inaudible]", "(inaudible)", "inaudible"]
         if stock.contains(lowered) || lowered.hasPrefix("[") {
