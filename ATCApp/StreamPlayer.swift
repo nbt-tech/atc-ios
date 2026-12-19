@@ -79,7 +79,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     private var icyMetaRemaining = -1
 
     // MARK: AGC state (persists across reconnects by design)
-    private var agcGain: Float = 200          // ~+46 dB starting point
+    private var agcGain: Float = 1.0          // +0 dB starting point (capped at 4.0 / +12dB in applyAGC)
     private var rmsEnvelope: Float = 0        // smoothed speech RMS (pre-gain)
     private var lastPrePeak: Float = 0
     private var lastPostPeak: Float = 0
@@ -150,7 +150,11 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         icyMetaRemaining = -1
         bytesReceived = 0
         lastLoggedCumulativeBytes = 0
-        jitterLock.locked { jitter.removeAll() }
+        jitterLock.locked {
+            jitter.removeAll()
+            underrunCount = 0
+            jitterStarted = false
+        }
         // NOTE: agcGain / rmsEnvelope intentionally NOT reset here.
 
         let context = Unmanaged.passUnretained(self).toOpaque()
