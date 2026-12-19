@@ -23,6 +23,19 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      # WhisperKit is an SPM dependency (argmax-oss-swift); resolve it
+      # explicitly so a resolution failure is obvious in the log instead
+      # of surfacing as a confusing compile error. macos-15 ships
+      # Xcode 16+, which WhisperKit requires.
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project ATCApp.xcodeproj \
+            -scheme ATCApp \
+            -derivedDataPath build
+
       - name: Build (no code signing)
         run: |
           xcodebuild \
