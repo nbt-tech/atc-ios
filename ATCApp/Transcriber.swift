@@ -294,12 +294,12 @@ final class Transcriber: NSObject, ObservableObject {
                 diag("atc prompt tokens=\(options.promptTokens?.count ?? 0)")
             }
         }
-        // ATC audio is noisy and clipped; relax the stock rejection
-        // thresholds so real calls are not dropped as no-speech, while
-        // the hallucination filter below catches stock phrases.
-        options.noSpeechThreshold = 0.7
+        // ATC audio is noisy and clipped; tighten no-speech / log-prob
+        // thresholds so noise/silence segments are less likely to be
+        // recognized as speech.
+        options.noSpeechThreshold = 0.55
         options.compressionRatioThreshold = 2.6
-        options.logProbThreshold = -1.2
+        options.logProbThreshold = -1.0
         let audioSeconds = Double(segment.count) / 16_000
         let started = Date()
         do {
@@ -320,14 +320,34 @@ final class Transcriber: NSObject, ObservableObject {
         }
     }
 
-    /// Stock phrases Whisper emits on noise/silence; not real traffic.
+    /// Stock phrases / acoustic-event labels / repetitive noise that Whisper
+    /// emits on noise or silence; not real ATC traffic.
     private static func isHallucination(_ text: String) -> Bool {
         let lowered = text.lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: " .,!?"))
+
+        // 既知のストックフレーズ
         let stock = ["thank you", "thanks for watching", "you",
                      "[music]", "(music)", "music", "bye", "goodbye",
                      "[inaudible]", "(inaudible)", "inaudible"]
-        return stock.contains(lowered) || lowered.hasPrefix("[")
+        if stock.contains(lowered) || lowered.hasPrefix("[") {
+            return true
+        }
+
+        // (gunshot), (buzzer), (static), (engine roaring) などの
+        // 音響イベント表記（括弧で囲まれた1〜数語）
+        if lowered.first == "(" && lowered.last == ")" {
+            return true
+        }
+
+        // 1〜2語の連続同一語（"the the", "and and", "uh uh" など）
+        let words = lowered.split(separator: " ", omittingEmptySubsequences: true)
+        if words.count >= 2, words.count <= 4,
+           Set(words).count == 1 {
+            return true
+        }
+
+        return false
     }
 
     /// "bravo one four" -> "B14", "five six six hotel" -> "566H".
