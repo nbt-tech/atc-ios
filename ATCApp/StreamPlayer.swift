@@ -80,6 +80,8 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
 
     // MARK: AGC state (persists across reconnects by design)
     private var agcGain: Float = 1.0          // +0 dB starting point (capped at 4.0 / +12dB in applyAGC)
+    /// AGC バイパス: true で gain=1.0 固定（無加工に近い音量で動作確認用）
+    private let agcBypass = false
     private var rmsEnvelope: Float = 0        // smoothed speech RMS (pre-gain)
     private var lastPrePeak: Float = 0
     private var lastPostPeak: Float = 0
@@ -214,7 +216,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         reconnectCount += 1
         // Fast first retry: drops are a known LiveATC pattern and the
         // jitter buffer covers a few seconds; don't waste them waiting.
-        let delay = min(4.0, 0.3 * pow(2.0, Double(reconnectCount - 1)))
+        let delay = min(20.0, max(3.0, 3.0 * pow(2.0, Double(reconnectCount - 1))))  // 404連打防止: 最初3秒、最大20秒
         DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.stopped else { return }
             self.connect()
@@ -452,6 +454,17 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
     /// silence does not pump gain to the cap and a single click cannot
     /// collapse it (RMS of a click over 128 ms is small).
     private func applyAGC(_ samples: inout [Float]) {
+        // AGC バイパス: gain=1.0 固定で無加工に近い音量を通す
+        if agcBypass {
+            var postPeak: Float = 0
+            for i in 0..<samples.count {
+                samples[i] = max(-0.98, min(0.98, samples[i]))
+                postPeak = max(postPeak, abs(samples[i]))
+            }
+            lastPostPeak = postPeak
+            return
+        }
+
         let frames = samples.count
         guard frames > 0 else { return }
         var sum: Float = 0
@@ -518,8 +531,7 @@ final class StreamPlayer: NSObject, URLSessionDataDelegate {
         guard !stopped else { return }
         jitterLock.lock()
         if !jitterStarted {
-            let waited = Date().timeIntervalSince(jitterStartedAt)
-            if jitter.count >= prebufferSamples || waited > 6 {
+            if jitter.count >= prebufferSamples {
                 jitterStarted = true
                 let seconds = Double(jitter.count) / 16_000
                 jitterLock.unlock()
